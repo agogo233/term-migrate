@@ -57,7 +57,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _read_body(self) -> dict:
-        length = int(self.headers.get("Content-Length") or 0)
+        length = max(0, int(self.headers.get("Content-Length") or 0))
         if length > BODY_LIMIT:
             raise ValueError("请求体过大")
         return json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
@@ -86,6 +86,10 @@ class Handler(BaseHTTPRequestHandler):
         if not self._host_ok():
             self._send_json({"error": "forbidden"}, 403)
             return
+        # 仅接受 application/json (封死 text/plain 表单 CSRF 简单请求)
+        if "application/json" not in (self.headers.get("Content-Type") or "").lower():
+            self._send_json({"error": "需要 application/json"}, 415)
+            return
         try:
             req = self._read_body()
             if self.path == "/api/browse":
@@ -96,10 +100,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(self.api_convert(req))
             else:
                 self._send_json({"error": "not found"}, 404)
-        except (ValueError, FileNotFoundError, PermissionError, OSError) as exc:
-            self._send_json({"error": str(exc)}, 400)
-        except json.JSONDecodeError:
-            self._send_json({"error": "请求体不是合法 JSON"}, 400)
+        except Exception as exc:  # 含 RedbError/BadZipFile 等源文件损坏场景
+            self._send_json({"error": str(exc) or type(exc).__name__}, 400)
 
     # ------------------------------------------------------------ API
     def api_browse(self, req: dict) -> dict:
@@ -307,7 +309,11 @@ function credsHtml(){
   return (CREDS[$('fmt').value]||[]).map(([k,l])=>
     `<label>${l}</label><input type="password" id="${k}">`).join('');
 }
-$('fmt').onchange=()=>{$('credBox').innerHTML=credsHtml();$('msg1').textContent='';};
+$('fmt').onchange=()=>{
+  $('credBox').innerHTML=credsHtml();$('msg1').textContent='';
+  SCAN=null;CHECKED=new Set();$('tbody').innerHTML='';$('scanMsg').innerHTML='';
+  $('s2').classList.remove('on');$('s3').classList.remove('on');
+};
 $('credBox').innerHTML=credsHtml();
 async function post(url,req){
   const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},
@@ -325,7 +331,7 @@ async function openBrowse(path){
     $('bPath').value=j.path||'(盘符根)';
     $('bSel').disabled=!j.path;
     $('bList').innerHTML=j.entries.map(e=>
-      `<div data-p="${e.path.replace(/"/g,'&quot;')}" data-d="${e.is_dir?1:0}">${e.name}</div>`).join('')
+      `<div data-p="${e.path.replace(/"/g,'&quot;')}" data-d="${e.is_dir?1:0}">${esc(e.name)}</div>`).join('')
       ||'<div style="color:var(--mut)">(空目录)</div>';
     for(const d of $('bList').children)d.onclick=()=>bEnter(d.dataset.p,d.dataset.d==='1');
     $('browseDlg').classList.add('on');
@@ -359,21 +365,25 @@ function refilter(){
   const tgt=$('tgt').value,ok=new Set(WP[tgt]||[]);
   $('tbody').innerHTML=SCAN.connections.map(c=>{
     const sup=ok.has(c.protocol);
+    if(!sup)CHECKED.delete(c.id);
     const cred=c.password_available?'<span class="badge">密码</span>':''
       +(c.has_key?'<span class="badge">密钥</span>':'')
       +(!c.password_available&&!c.has_key?'<span class="badge no">无凭据</span>':'');
-    const extra=[c.proxy?'代理':'',c.tunnels?'隧道×'+c.tunnels:'',c.jump_ref?'跳板→'+c.jump_ref:'']
-      .filter(Boolean).map(x=>`<span class="badge">${esc(x)}</span>`).join(' ');
-    return `<tr><td><input type="checkbox" ${CHECKED.has(c.id)?'checked':''}
-      ${sup?'':'disabled'} onchange="ck('${c.id}',this.checked)"></td>
-      <td>${esc(c.name)}${sup?'':' <span class="badge warn">目标不支持'+c.protocol+'</span>'}</td>
+    const extra=[c.proxy?'代理':'',c.tunnels?'隧道×'+c.tunnels:'',c.jump_ref?'跳板→'+esc(c.jump_ref):'']
+      .filter(Boolean).map(x=>`<span class="badge">${x}</span>`).join(' ');
+    return `<tr><td><input type="checkbox" data-id="${esc(c.id)}"
+      ${CHECKED.has(c.id)?'checked':''} ${sup?'':'disabled'}></td>
+      <td>${esc(c.name)}${sup?'':' <span class="badge warn">目标不支持'+esc(c.protocol)+'</span>'}</td>
       <td><span class="badge">${esc(c.protocol)}</span></td>
       <td>${esc(c.host)}:${c.port}</td><td>${esc(c.username)}</td>
       <td>${esc(c.group)}</td><td>${cred} ${extra}</td></tr>`;
   }).join('');
 }
-function ck(id,on){on?CHECKED.add(id):CHECKED.delete(id);}
-function toggleAll(){$('all').checked;
+$('tbody').addEventListener('change',e=>{
+  if(e.target.matches('input[type=checkbox][data-id]'))
+    e.target.checked?CHECKED.add(e.target.dataset.id):CHECKED.delete(e.target.dataset.id);
+});
+function toggleAll(){
   const tgt=$('tgt').value,ok=new Set(WP[tgt]||[]);
   for(const c of SCAN.connections)if(ok.has(c.protocol))
     $('all').checked?CHECKED.add(c.id):CHECKED.delete(c.id);

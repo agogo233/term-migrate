@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: read
+  actions: write
 
 jobs:
   build:
@@ -31,16 +32,26 @@ jobs:
           pyinstaller --onefile --noconsole --name tmigrate-gui
           --hidden-import cryptography.hazmat.primitives.ciphers.aead
           --hidden-import cryptography.hazmat.decrepit.ciphers.modes
+          --collect-all argon2 --collect-all msgpack
           gui.py
 
       - name: Smoke test exe
         shell: pwsh
         run: |
           $p = Start-Process -FilePath dist/tmigrate-gui.exe -ArgumentList "--no-browser","--port","18476" -PassThru
-          Start-Sleep -Seconds 6
-          $r = Invoke-WebRequest -Uri "http://127.0.0.1:18476/" -UseBasicParsing
-          if ($r.StatusCode -ne 200 -or $r.Content -notmatch "tmigrate") { throw "exe smoke test failed" }
-          Stop-Process -Id $p.Id -Force
+          try {
+            $ok = $false
+            foreach ($i in 1..15) {
+              Start-Sleep -Seconds 2
+              try {
+                $r = Invoke-WebRequest -Uri "http://127.0.0.1:18476/" -UseBasicParsing
+                if ($r.StatusCode -eq 200 -and $r.Content -match "tmigrate") { $ok = $true; break }
+              } catch { }
+            }
+            if (-not $ok) { throw "exe smoke test failed" }
+          } finally {
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+          }
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
