@@ -542,6 +542,23 @@ def test_mobaxterm() -> None:
             Path(td) / "out4.ini")
         check("MobaXterm 无主密码不写密码", "[Passwords]" not in
               out4.open(encoding="utf-8", newline="").read())
+        # 长度变体: 2 字符密码触发 b64 padding 路径; 空 username 被拒; 同端点冲突 warn
+        db5 = IRDatabase(connections=[
+            IRConnection(id="", name="p2", protocol="ssh", host="h2", port=22,
+                         username="u2", password="ab", group="g"),
+            IRConnection(id="", name="nouser", protocol="ssh", host="h3", port=22,
+                         username="", password="xx", group="g"),
+            IRConnection(id="", name="p2dup", protocol="ssh", host="h2", port=22,
+                         username="u2", password="different", group="g")])
+        out5 = mobaxterm.write_mobaxterm(db5, Path(td) / "out5.ini", master_password=master)
+        out5_text = out5.open(encoding="utf-8", newline="").read()
+        db6 = mobaxterm.read_mobaxterm(out5, master)
+        check("MobaXterm 密码往返-短密码", next(
+            c for c in db6.connections if c.name == "p2").password == "ab")
+        check("MobaXterm label 拒绝+去重",
+              "ssh:22:@h3" not in out5_text
+              and out5_text.count("ssh:22:u2@h2=") == 1
+              and any(t == "warn" and "不同密码" in m for t, m in db5.report.items))
 
 
 def run() -> int:

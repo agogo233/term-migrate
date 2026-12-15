@@ -59,7 +59,7 @@ def do_write(fmt: str, db: IRDatabase, path: str, args: argparse.Namespace) -> N
         out = mobaxterm.write_mobaxterm(db, path, master_password=args.moba_master_password)
         out_info = f"输出: {out}  导入方式: MobaXterm 会话管理器 -> 导入 ini"
         if args.moba_master_password:
-            out_info += "  (密码已按该主密码加密写入)"
+            out_info += "  (已提供主密码, 密码条目加密写入情况见上方报告; 导入端主密码须设为该值)"
         db.report.info(out_info)
     elif fmt == "nyaterm":
         raise ValueError("NyaTerm 仅支持作为源 (只读), 不支持写入")
@@ -118,7 +118,7 @@ def main() -> int:
     pc.add_argument("--to-path", required=True)
     pc.add_argument("--secret-key", default=None, help="MeatShell secret.key (默认自动查找)")
     pc.add_argument("--oxide-passphrase", default=None, help=".oxide 档案包导出口令")
-    pc.add_argument("--moba-master-password", default=None, help="MobaXterm 主密码 (解密用)")
+    pc.add_argument("--moba-master-password", default=None, help="MobaXterm 主密码 (读写共用; 源/目标同口令, 导入端须设为同一个)")
     pc.add_argument("--export-keys", default=None, help="内联私钥导出目录")
     pc.set_defaults(func=cmd_convert)
 

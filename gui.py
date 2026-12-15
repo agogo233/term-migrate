@@ -316,6 +316,7 @@ $('fmt').onchange=()=>{
   $('credBox').innerHTML=credsHtml();$('msg1').textContent='';
   SCAN=null;CHECKED=new Set();$('tbody').innerHTML='';$('scanMsg').innerHTML='';
   $('s2').classList.remove('on');$('s3').classList.remove('on');
+  tgtHint();
 };
 $('credBox').innerHTML=credsHtml();
 async function post(url,req){
@@ -357,6 +358,7 @@ async function scan(){
       moba_master_password:$('moba_master_password')?.value});
     SCAN=j;WP=j.writer_protocols;CHECKED=new Set(j.connections.map(c=>c.id));
     $('s2').classList.add('on');
+    tgtHint();
     const warns=j.report.filter(t=>t[0]==='warn').map(t=>t[1]);
     $('scanMsg').innerHTML=warns.length?`<div class="hint">${warns.map(esc).join('<br>')}</div>`:'';
     refilter();window.scrollTo({top:$('s2').offsetTop,behavior:'smooth'});
@@ -364,8 +366,8 @@ async function scan(){
 }
 function esc(s){const d=document.createElement('div');d.textContent=s;return d.innerHTML;}
 function tgtHint(){
-  if($('tgt').value==='mobaxterm'&&!$('secret_key')&&!$('moba_master_password')){
-    $('tgtCreds').innerHTML='<label>MobaXterm 主密码 (填入则密码加密迁移; 源为 MobaXterm 时请在步骤①填写)</label>'
+  if($('tgt').value==='mobaxterm'&&$('fmt').value!=='mobaxterm'){
+    $('tgtCreds').innerHTML='<label>MobaXterm 主密码 (填入则密码加密迁移; 导入端须设为同一主密码)</label>'
       +'<input type="password" id="target_moba_master_password">';
   }else{$('tgtCreds').innerHTML='';}
 }

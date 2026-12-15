@@ -119,12 +119,18 @@ def _moba_encrypt(plain: str, key: bytes) -> str:
 
 
 def _password_entry_label(c: IRConnection) -> str | None:
-    """[Passwords] 条目标签 proto:port:user@host; 含分隔符的 user/host 无法安全编码。"""
-    if "@" in c.username or ":" in c.username or "@" in c.host or any(
-            ch.isspace() for ch in (c.username + c.host)):
+    """[Passwords] 条目标签 proto:port:user@host; 以下情况无法安全编码, 返回 None 由调用方 warn:
+    空 user/host; user 含 @ : = 空白; host 含 @ : = 空白 (含 IPv6 冒号, 真实 MobaXterm 解析无证据);
+    user 为 <default>/<none> (读回时 reader 短路跳过查表, 条目成死代码)。"""
+    u, h = c.username, c.host
+    if not u or not h or u in ("<default>", "<none>"):
+        return None
+    if any(ch in u for ch in "@:=") or any(ch in h for ch in "@:="):
+        return None
+    if any(ch.isspace() for ch in (u + h)):
         return None
     port = c.port or MOBA_DEFAULT_PORT[c.protocol]
-    return f"{c.protocol}:{port}:{c.username}@{c.host.lower()}"
+    return f"{c.protocol}:{port}:{u}@{h.lower()}"
 
 
 def _master_key(master_password: str) -> bytes:
@@ -275,7 +281,7 @@ def write_mobaxterm(db: IRDatabase, output: str | Path,
         if proto is None:
             rep.skip(f"[{c.name}] MobaXterm 不支持 {c.protocol}, 跳过")
             continue
-        if c.password and master_password is None:
+        if c.password and not master_password:
             rep.warn(f"[{c.name}] 未提供 MobaXterm 主密码, 密码不写入; 首次连接时输入")
         by_folder.setdefault(c.group, []).append(c)
 
@@ -283,17 +289,23 @@ def write_mobaxterm(db: IRDatabase, output: str | Path,
     pw_lines: list[str] = []
     if master_password:
         key = _master_key(master_password)
+        seen: dict[str, str] = {}
         for conns in by_folder.values():
             for c in conns:
                 if not c.password:
                     continue
                 label = _password_entry_label(c)
                 if label is None:
-                    rep.warn(f"[{c.name}] 用户名/主机含分隔符, 无法写入 [Passwords] 条目; 首次连接时输入")
+                    rep.warn(f"[{c.name}] 用户名/主机不满足 [Passwords] 条目编码, 密码未写入; 首次连接时输入")
                     continue
+                if label in seen:
+                    if seen[label] != c.password:
+                        rep.warn(f"[{c.name}] 同端点已有不同密码条目, 以先出现者为准")
+                    continue
+                seen[label] = c.password
                 pw_lines.append(f"{label}={_moba_encrypt(c.password, key)}")
         if pw_lines:
-            rep.info(f"已写入 {len(pw_lines)} 条密码 (legacy 零 IV 加密), 主密码即导入后解密口令")
+            rep.info(f"已写入 {len(pw_lines)} 条密码 (legacy 零 IV 加密); 导入端 MobaXterm 主密码须设为该值, 否则条目不可解")
 
     lines: list[str] = []
     folder_index = 0
@@ -327,8 +339,10 @@ def write_mobaxterm(db: IRDatabase, output: str | Path,
         lines.append("[Passwords]")
         lines.extend(pw_lines)
         lines.append("")
-    if not pw_lines:
+    elif not master_password:
         rep.info("MobaXterm 密码不写入 (加密需主密码); 未迁移的代理/网关见报告")
+    else:
+        rep.info("已提供主密码, 但无可写入的密码条目")
 
     out_path = Path(output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
