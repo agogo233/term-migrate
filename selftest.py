@@ -1,0 +1,525 @@
+"""term-migrate 内置回归测试: python3 tmigrate.py selftest。
+
+覆盖:
+  1. redb_reader: PageNumber 编码 + 合成 redb 数据库解析 + NyaTerm reader
+  2. MeatShell: sessions.json 读取 -> IR -> 导出 -> 再读语义等价
+  3. OxideTerm: connections.json 写/读往返 + .oxide v2 容器解码
+  4. uniTerm: 写/读往返
+  5. MobaXterm: 真实 Bookmarks 样例 (UTF-16LE + 密码加密) 解密读取 + 写/读往返
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import struct
+import sys
+import tempfile
+import zipfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from formats import meatshell, mobaxterm, nyaterm, oxideterm, uniterm
+from ir import IRConnection, IRDatabase, IRProxy, IRTunnel
+from redb_reader import PageNumber, RedbFile
+
+FAILURES: list[str] = []
+
+
+def check(label: str, cond: bool) -> None:
+    print(f"  {'PASS' if cond else 'FAIL'}  {label}")
+    if not cond:
+        FAILURES.append(label)
+
+
+# ---------------------------------------------------------------- 合成 redb
+
+def build_leaf_page(pairs: list[tuple[bytes, bytes]], page_size: int = 4096) -> bytes:
+    n = len(pairs)
+    header = 4 + 8 * n
+    keys = b"".join(k for k, _ in pairs)
+    vals = b"".join(v for _, v in pairs)
+    if header + len(keys) + len(vals) > page_size:
+        raise ValueError("合成页溢出")
+    page = bytearray(page_size)
+    page[0] = 1  # LEAF
+    struct.pack_into("<H", page, 2, n)
+    off = header
+    for i, (k, _) in enumerate(pairs):
+        off += len(k)
+        struct.pack_into("<I", page, 4 + 4 * i, off)
+    for i, (_, v) in enumerate(pairs):
+        off += len(v)
+        struct.pack_into("<I", page, 4 + 4 * n + 4 * i, off)
+    page[header:off] = keys + vals
+    return bytes(page)
+
+
+def btree_header_bytes(pn: PageNumber, length: int = 0) -> bytes:
+    return pn.encode() + b"\x00" * 16 + struct.pack("<Q", length)
+
+
+def table_def_bytes(root_pn: PageNumber | None, length: int = 0) -> bytes:
+    b = bytearray()
+    b.append(3)  # TableType::Normal
+    b += struct.pack("<Q", length)
+    if root_pn is None:
+        b.append(0)
+        return bytes(b)
+    b.append(1)
+    b += btree_header_bytes(root_pn)
+    b.append(0)  # fixed_key_size = None
+    b.append(0)  # fixed_value_size = None
+    b += struct.pack("<I", 1)  # key_alignment
+    b += struct.pack("<I", 1)  # value_alignment
+    b += struct.pack("<I", 4) + b"&str"
+    b += b"&[u8]"
+    return bytes(b)
+
+
+def build_redb(user_tables: dict[str, list[tuple[bytes, bytes]]]) -> bytes:
+    """单 region 布局: page0=超级头, page1=region 头, page2+=数据页。
+
+    user_root 与 system_root 各为一棵单叶树。数据页分配: 0=user 表定义叶,
+    1=system 表定义叶, 2+=各表内容叶。
+    """
+    page_size = 4096
+    region_header_pages = 1
+    region_max = 64
+
+    # 页面布局: 数据页从 index 0 开始 (地址 = 4096*2 + idx*page_size)
+    def pn(idx: int) -> PageNumber:
+        return PageNumber(0, idx, 0)
+
+    user_def_leaf = build_leaf_page(
+        [(name.encode(), table_def_bytes(pn(2 + i))) for i, name in enumerate(user_tables)])
+    sys_def_leaf = build_leaf_page([(b".dummy", table_def_bytes(None))])
+
+    pages: list[bytes] = [user_def_leaf, sys_def_leaf]
+    for rows in user_tables.values():
+        pages.append(build_leaf_page(rows))
+
+    user_root = btree_header_bytes(pn(0), len(user_tables))
+    system_root = btree_header_bytes(pn(1), 1)
+
+    header = bytearray(page_size)
+    header[:9] = b"redb\x1a\n\xa9\r\n"
+    header[9] = 0  # primary slot 0
+    struct.pack_into("<I", header, 12, page_size)
+    struct.pack_into("<I", header, 16, region_header_pages)
+    struct.pack_into("<I", header, 20, region_max)
+    struct.pack_into("<I", header, 24, 0)   # num_full_regions
+    struct.pack_into("<I", header, 28, len(pages))  # trailing data pages
+    slot = bytearray(128)
+    slot[0] = 1  # version
+    slot[1] = 1  # user_root non-null
+    slot[2] = 1  # system_root non-null
+    slot[8:40] = user_root
+    slot[40:72] = system_root
+    header[64:192] = slot
+
+    out = bytearray(header)
+    out += b"\x00" * page_size  # region header page
+    out += b"".join(pages)
+    return bytes(out)
+
+
+def build_branch_page(children: list[PageNumber], sep_keys: list[bytes], page_size: int = 4096) -> bytes:
+    """分支页: mem[0]=2, num_keys@2, checksums@8(16B each), child pages, key offsets, keys。
+
+    children = num_keys + 1, sep_keys = num_keys 个分隔键 (长度无意义, 只用于排序)。
+    """
+    num_keys = len(sep_keys)
+    n_children = num_keys + 1
+    assert len(children) == n_children
+    checksums_base = 8
+    pages_base = checksums_base + 16 * n_children
+    key_off_base = pages_base + 8 * n_children
+    key_section_start = key_off_base + 4 * num_keys
+    keys = b"".join(sep_keys)
+    key_ends = []
+    off = key_section_start
+    for k in sep_keys:
+        off += len(k)
+        key_ends.append(off)
+    page = bytearray(page_size)
+    page[0] = 2  # BRANCH
+    struct.pack_into("<H", page, 2, num_keys)
+    for i in range(n_children):
+        page[checksums_base + 16 * i: checksums_base + 16 * i + 16] = b"\x00" * 16
+        page[pages_base + 8 * i: pages_base + 8 * i + 8] = children[i].encode()
+    for i, e in enumerate(key_ends):
+        struct.pack_into("<I", page, key_off_base + 4 * i, e)
+    page[key_section_start:off] = keys
+    return bytes(page)
+
+
+NYA_CONN_JSON = json.dumps({
+    "id": "11111111-2222-3333-4444-555555555555",
+    "name": "web-prod",
+    "type": "ssh",
+    "host": "10.1.1.5",
+    "port": 2222,
+    "username": "deploy",
+    "encoding": "utf-8",
+    "group_id": "g1",
+    "description": "生产 Web 机",
+    "auth": {"mode": "password", "password": "nya-pw", "has_password": True},
+}).encode()
+
+NYA_CONN2_JSON = json.dumps({
+    "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+    "name": "nas",
+    "type": "telnet",
+    "host": "192.168.1.1",
+    "port": 23,
+    "username": "admin",
+    "auth": {"mode": "none"},
+}).encode()
+
+NYA_GROUP_JSON = json.dumps({"id": "g1", "name": "生产"}).encode()
+NYA_CRED_JSON = json.dumps({"id": "k1", "name": "id_rsa", "path": "/home/u/.ssh/id_rsa"}).encode()
+
+
+def test_redb_and_nyaterm() -> None:
+    print("== redb_reader / nyaterm ==")
+    # PageNumber 编码往返
+    for order, idx, region in ((0, 3, 5), (2, 7, 1), (0, 1, 0)):
+        raw = PageNumber(region, idx, order).encode()
+        got = PageNumber.decode(raw)
+        check(f"PageNumber 往返 r{region} i{idx} o{order}",
+              got == PageNumber(region, idx, order))
+
+    redb_bytes = build_redb({
+        "connections": [(b"connections/c1", NYA_CONN_JSON), (b"connections/c2", NYA_CONN2_JSON)],
+        "groups": [(b"groups/g1", NYA_GROUP_JSON)],
+        "credentials": [(b"credentials/credential/k1", NYA_CRED_JSON)],
+    })
+    with tempfile.TemporaryDirectory() as td:
+        db_file = Path(td) / "nyaterm.redb"
+        db_file.write_bytes(redb_bytes)
+        rf = RedbFile(db_file)
+        check("表清单", rf.tables() == ["connections", "credentials", "groups"])
+        rows = rf.iter_table("connections")
+        check("connections 行数", len(rows) == 2)
+
+        db = nyaterm.read_nyaterm(db_file)
+        check("NyaTerm 连接数", len(db.connections) == 2)
+        c1 = next(c for c in db.connections if c.name == "web-prod")
+        check("NyaTerm ssh 字段", c1.protocol == "ssh" and c1.host == "10.1.1.5"
+              and c1.port == 2222 and c1.username == "deploy"
+              and c1.password == "nya-pw" and c1.password_available
+              and c1.group == "生产" and c1.notes == "生产 Web 机")
+        c2 = next(c for c in db.connections if c.name == "nas")
+        check("NyaTerm telnet/none", c2.protocol == "telnet" and c2.auth_type == "none")
+
+        # zip 便携快照变体
+        zip_file = Path(td) / "portable.zip"
+        with zipfile.ZipFile(zip_file, "w") as zf:
+            zf.writestr("nyaterm.redb", redb_bytes)
+        db2 = nyaterm.read_nyaterm(zip_file)
+        check("NyaTerm zip 快照", len(db2.connections) == 2)
+
+    # 分支页 (BRANCH) 覆盖: 表定义树与 connections 表 root 均为分支页
+    def pn_data(idx: int) -> PageNumber:
+        return PageNumber(0, idx, 0)
+
+    def_leaf_left = build_leaf_page(
+        [(b"connections", table_def_bytes(pn_data(4)))])
+    def_leaf_right = build_leaf_page([
+        (b"credentials", table_def_bytes(pn_data(6))),
+        (b"groups", table_def_bytes(pn_data(5))),
+    ])
+    conn_leaf_left = build_leaf_page([(b"connections/c1", NYA_CONN_JSON)])
+    conn_leaf_right = build_leaf_page([(b"connections/c2", NYA_CONN2_JSON)])
+    conn_branch = build_branch_page([pn_data(2), pn_data(3)], [b"m"])
+    groups_leaf = build_leaf_page([(b"groups/g1", NYA_GROUP_JSON)])
+    cred_leaf = build_leaf_page([(b"credentials/credential/k1", NYA_CRED_JSON)])
+    def_branch = build_branch_page([pn_data(0), pn_data(1)], [b"b"])
+    sys_leaf = build_leaf_page([(b".dummy", table_def_bytes(None))])
+
+    pages = [def_leaf_left, def_leaf_right, conn_leaf_left, conn_leaf_right,
+             conn_branch, groups_leaf, cred_leaf, def_branch, sys_leaf]
+    user_root = btree_header_bytes(pn_data(7), 2)
+    system_root = btree_header_bytes(pn_data(8), 1)
+    header = bytearray(4096)
+    header[:9] = b"redb\x1a\n\xa9\r\n"
+    header[9] = 0
+    struct.pack_into("<I", header, 12, 4096)
+    struct.pack_into("<I", header, 16, 1)
+    struct.pack_into("<I", header, 20, 64)
+    struct.pack_into("<I", header, 24, 0)
+    struct.pack_into("<I", header, 28, len(pages))
+    slot = bytearray(128)
+    slot[0] = 1
+    slot[1] = 1
+    slot[2] = 1
+    slot[8:40] = user_root
+    slot[40:72] = system_root
+    header[64:192] = slot
+    branch_redb = bytes(header) + b"\x00" * 4096 + b"".join(pages)
+
+    with tempfile.TemporaryDirectory() as td:
+        f = Path(td) / "branch.redb"
+        f.write_bytes(branch_redb)
+        db3 = nyaterm.read_nyaterm(f)
+        check("redb 分支页遍历", len(db3.connections) == 2
+              and {c.name for c in db3.connections} == {"web-prod", "nas"})
+
+
+# ---------------------------------------------------------------- MeatShell
+
+def test_meatshell() -> None:
+    print("== meatshell ==")
+    doc = {
+        "sessions": [
+            {"id": "ms-1", "name": "prod", "host": "h1", "port": 22, "user": "root",
+             "auth": "password", "password": meatshell.ms_seal_export("s3cr3t"),
+             "kind": "ssh", "group": "核心", "note": "n1",
+             "forwards": [{"kind": "local", "bind_addr": "127.0.0.1", "bind_port": 8080,
+                           "host": "db", "host_port": 5432, "name": "pg", "auto_start": True}],
+             "encoding": "GBK", "term_type": "xterm", "x11_forwarding_enabled": True},
+            {"id": "ms-2", "name": "win", "host": "h2", "port": 3389, "user": "admin",
+             "kind": "rdp", "rdp_domain": "CORP", "rdp_network": "lan", "rdp_gfx": False,
+             "rdp_sound": True, "rdp_clipboard": False, "rdp_width": 1920, "rdp_height": 1080},
+        ],
+    }
+    with tempfile.TemporaryDirectory() as td:
+        src = Path(td) / "sessions.json"
+        src.write_text(json.dumps(doc), encoding="utf-8")
+        db = meatshell.read_meatshell(src)
+        check("MeatShell 读入", len(db.connections) == 2
+              and db.connections[0].password == "s3cr3t"
+              and db.connections[0].tunnels[0].host == "db"
+              and db.connections[0].options["encoding"] == "GBK")
+        check("MeatShell RDP options", db.connections[1].options["rdp_domain"] == "CORP"
+              and db.connections[1].options["rdp_gfx"] is False
+              and db.connections[1].options["rdp_width"] == 1920)
+
+        out = meatshell.write_meatshell(db, Path(td) / "export.json")
+        doc2 = json.loads(out.read_text(encoding="utf-8"))
+        s1 = doc2["sessions"][0]
+        check("MeatShell 导出密码重封", s1["password"].startswith("enc:exp:v1:")
+              and meatshell.ms_decrypt_secret(s1["password"], None) == "s3cr3t")
+        check("MeatShell 导出隧道", s1["forwards"][0]["host"] == "db"
+              and s1["forwards"][0]["host_port"] == 5432)
+        s2 = doc2["sessions"][1]
+        check("MeatShell 导出 RDP", s2["kind"] == "rdp" and s2["rdp_domain"] == "CORP"
+              and s2["rdp_gfx"] is False and s2["rdp_width"] == 1920)
+
+        db2 = meatshell.read_meatshell(out)
+        c0 = db2.connections[0]
+        check("MeatShell 语义等价", c0.password == "s3cr3t" and c0.group == "核心"
+              and c0.tunnels[0].bind_port == 8080 and c0.options["encoding"] == "GBK")
+
+
+# ---------------------------------------------------------------- OxideTerm
+
+def test_oxideterm() -> None:
+    print("== oxideterm ==")
+    db = IRDatabase()
+    db.add(IRConnection(id="ox-1", name="prod", protocol="ssh", host="h3", port=2200,
+                        username="root", auth_type="password", password="p@ss",
+                        group="grp", notes="n", color="red",
+                        proxy=IRProxy(scheme="socks5", host="1.2.3.4", port=1080),
+                        tunnels=[IRTunnel(kind="local", bind_port=9999, host="i", host_port=80)],
+                        jump_ref="ox-2", source_tool="test"))
+    db.add(IRConnection(id="ox-2", name="jump", protocol="ssh", host="b", port=22,
+                        username="u", auth_type="key", key_path="/k", password="kpp",
+                        options={"keepalive_interval": 60, "keepalive_max": 5},
+                        source_tool="test"))
+    db.add(IRConnection(id="ox-3", name="desktop", protocol="rdp", host="h4", port=3389,
+                        username="adm", domain="DOM", group="grp",
+                        options={"rdp_network": "lan", "rdp_gfx": False}, source_tool="test"))
+    db.add(IRConnection(id="ox-4", name="ser", protocol="serial", host="", port=115200,
+                        source_tool="test"))
+    with tempfile.TemporaryDirectory() as td:
+        oxideterm.write_oxideterm(db, td)
+        doc = json.loads((Path(td) / "connections.json").read_text(encoding="utf-8"))
+        check("Oxide 写入 ssh+rdp", len(doc["connections"]) == 2
+              and len(doc["remote_desktop_profiles"]) == 1
+              and doc["groups"] == ["grp"])
+        secrets = json.loads((Path(td) / "secrets_import.json").read_text(encoding="utf-8"))
+        check("Oxide secrets 注入", {s["key"] for s in secrets["secrets"]} == {"password", "passphrase"})
+        prof = doc["remote_desktop_profiles"][0]
+        check("Oxide RDP profile", prof["domain"] == "DOM"
+              and prof["session_options"]["rdp"] == {"networkProfile": "lan",
+                                                     "disableGraphicsPipeline": True})
+
+        db2 = oxideterm.read_oxideterm(Path(td) / "connections.json")
+        check("Oxide 读回无密码", db2.connections[0].password == ""
+              and db2.connections[0].host == "h3" and db2.connections[0].proxy is not None)
+        # options/forwards 往返保留 (oxideterm→oxideterm)
+        d = json.loads((Path(td) / "connections.json").read_text(encoding="utf-8"))
+        c0 = next(x for x in d["connections"] if x["id"] == "ox-1")
+        c1 = next(x for x in d["connections"] if x["id"] == "ox-2")
+        check("Oxide options 往返", c0["options"].get("jump_host") == "ox-2"
+              and c1["options"].get("keep_alive_interval") == 60
+              and c1["options"].get("keep_alive_count_max") == 5)
+        check("Oxide forwards 往返", c0["forwards"][0]["forward_type"] == "local"
+              and c0["forwards"][0]["bind_port"] == 9999
+              and c0["forwards"][0]["target_host"] == "i")
+        # 二次写入: 已存在 id 应跳过而非追加副本
+        oxideterm.write_oxideterm(db, td)
+        d2 = json.loads((Path(td) / "connections.json").read_text(encoding="utf-8"))
+        check("Oxide 二次写入幂等", len(d2["connections"]) == 2
+              and len(d2["remote_desktop_profiles"]) == 1)
+
+    # .oxide v2 容器
+    try:
+        import argon2
+        import msgpack
+        from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+    except ImportError:
+        print("  SKIP  .oxide 容器用例 (缺 argon2-cffi/msgpack)")
+        return
+    payload = {"version": 2, "connections": [{
+        "source_connection_id": "c1", "name": "prod", "host": "h", "port": 22,
+        "username": "root", "auth": {"type": "password", "password": "pw1"},
+        "group": "g", "notes": "nn",
+        "options": {"jump_host": "c2", "term_type": "xterm",
+                    "terminal": {"encoding": "gbk", "session_log_policy": "automatic"}},
+    }], "ssh_login_credentials": []}
+    body = bytes([oxideterm.OXIDE_PURPOSE_ARCHIVE]) + msgpack.packb([{"n": 1}, payload], use_bin_type=True)
+    salt = os.urandom(32)
+    m, t, p_ = oxideterm.OXIDE_KDF_PARAMS[1]
+    key = argon2.low_level.hash_secret_raw(b"testpass", salt, time_cost=t, memory_cost=m,
+                                           parallelism=p_, hash_len=32,
+                                           type=argon2.low_level.Type.ID, version=0x13)
+    nonce = os.urandom(12)
+    header = oxideterm.OXIDE_MAGIC + struct.pack("<IIII", 2, 1, 0, len(body)) + salt + nonce
+    with tempfile.TemporaryDirectory() as td:
+        f = Path(td) / "bundle.oxide"
+        f.write_bytes(header + ChaCha20Poly1305(key).encrypt(nonce, body, header))
+        db3 = oxideterm.read_oxideterm(f, "testpass")
+        c = db3.connections[0]
+        check(".oxide 解码", c.id == "c1" and c.password == "pw1"
+              and c.options["encoding"] == "GBK" and c.options["session_log"] == "on"
+              and c.jump_ref == "c2")
+        try:
+            oxideterm.read_oxideterm(f, "wrong")
+            check(".oxide 错误口令应失败", False)
+        except ValueError:
+            check(".oxide 错误口令应失败", True)
+
+
+# ---------------------------------------------------------------- uniTerm
+
+def test_uniterm() -> None:
+    print("== uniterm ==")
+    doc = {"groups": [{"id": "g1", "name": "业务"}], "connections": [
+        {"id": "u1", "name": "app", "type": "ssh", "host": "10.0.0.9", "port": 22,
+         "user": "svc", "authType": "password", "password": "upw", "groupId": "g1",
+         "postLoginScript": "tmux a"},
+        {"id": "u2", "name": "w2k", "type": "rdp", "host": "10.0.0.10", "port": 3389,
+         "user": "adm", "authType": "password", "password": "rpw",
+         "rdpFixedWidth": 2560, "rdpSmartSizing": True},
+    ]}
+    with tempfile.TemporaryDirectory() as td:
+        src = Path(td) / "connections.json"
+        src.write_text(json.dumps(doc), encoding="utf-8")
+        db = uniterm.read_uniterm(src)
+        check("uniTerm 读入", len(db.connections) == 2
+              and db.connections[0].password == "upw" and db.connections[0].group == "业务"
+              and db.connections[0].options["post_login_script"] == "tmux a")
+
+        out = uniterm.write_uniterm(db, Path(td) / "out.json")
+        doc2 = json.loads(out.read_text(encoding="utf-8"))
+        check("uniTerm 往返", doc2["connections"][0]["password"] == "upw"
+              and doc2["connections"][1]["rdpFixedWidth"] == 2560
+              and doc2["connections"][1]["rdpSmartSizing"] is True
+              and len(doc2["groups"]) == 1)
+        db2 = uniterm.read_uniterm(out)
+        check("uniTerm 再读", db2.connections[0].group == "业务"
+              and db2.connections[1].options["rdp_smart_sizing"] is True)
+
+
+# ---------------------------------------------------------------- MobaXterm
+
+def _moba_encrypt(plain: str, master: str) -> str:
+    from cryptography.hazmat.primitives.ciphers import Cipher, modes
+    try:
+        from cryptography.hazmat.decrepit.ciphers.modes import CFB8
+    except ImportError:
+        from cryptography.hazmat.primitives.ciphers.modes import CFB8
+    key = hashlib.sha512(master.encode("utf-8")).digest()[:32]
+    iv = Cipher(__import__("cryptography").hazmat.primitives.ciphers.algorithms.AES(key),
+                modes.ECB()).encryptor().update(b"\x00" * 16)
+    enc = Cipher(__import__("cryptography").hazmat.primitives.ciphers.algorithms.AES(key),
+                 CFB8(iv)).encryptor()
+    ct = enc.update(plain.encode("utf-8") + b"\x00") + enc.finalize()
+    return base64.b64encode(ct).decode().rstrip("=")
+
+
+MOBA_INI = """[Bookmarks]
+SubRep=生产\\web
+ImgNum=51
+web1=#109#0%10.0.0.1%22%deploy%-1%-1%%ls -la%%%%%%%%%%%%%%%%%%%
+db1=#109#0%10.0.0.2%2222%root%-1%-1%%%%%%%%%%%%%%%%%%%%%
+old=#109#2%10.0.0.3%2323%cons%
+legacy=#109#1%10.0.0.4%23%admin%
+[Passwords]
+ssh:22:deploy@10.0.0.1={pw1}
+"""
+
+
+def test_mobaxterm() -> None:
+    print("== mobaxterm ==")
+    master = "test-master"
+    ini_text = MOBA_INI.replace("{pw1}", _moba_encrypt("webpw", master))
+    with tempfile.TemporaryDirectory() as td:
+        src = Path(td) / "MobaXterm.ini"
+        src.write_bytes(b"\xff\xfe" + ini_text.encode("utf-16-le"))
+        db = mobaxterm.read_mobaxterm(src, master)
+        check("MobaXterm 读入条数", len(db.connections) == 3)
+        c1 = next(c for c in db.connections if c.name == "web1")
+        check("MobaXterm ssh+解密", c1.protocol == "ssh" and c1.host == "10.0.0.1"
+              and c1.port == 22 and c1.username == "deploy"
+              and c1.password == "webpw" and c1.group == "生产/web"
+              and c1.options["post_login_script"] == "ls -la")
+        c2 = next(c for c in db.connections if c.name == "db1")
+        check("MobaXterm 非标端口", c2.port == 2222 and c2.password == "")
+        check("MobaXterm 不支持类型跳过", all(c.name != "old" for c in db.connections))
+        c4 = next(c for c in db.connections if c.name == "legacy")
+        check("MobaXterm telnet", c4.protocol == "telnet" and c4.port == 23)
+
+        out = mobaxterm.write_mobaxterm(db, Path(td) / "out.ini")
+        db2 = mobaxterm.read_mobaxterm(out, master)
+        b1 = next(c for c in db2.connections if c.name == "web1")
+        check("MobaXterm 往返", b1.protocol == "ssh" and b1.host == "10.0.0.1"
+              and b1.port == 22 and b1.username == "deploy"
+              and b1.options["post_login_script"] == "ls -la" and b1.group == "生产/web")
+        b1.key_path = "/keys/id_rsa"
+        b2 = next(c for c in db2.connections if c.name == "legacy")
+        out2 = mobaxterm.write_mobaxterm(
+            IRDatabase(connections=[b1, IRConnection(id="", name="v1", protocol="vnc",
+                                                     host="v", port=5900, group="test"),
+                                    b2], report=db2.report),
+            Path(td) / "out2.ini")
+        out2_text = out2.open(encoding="utf-8", newline="").read()
+        check("MobaXterm 多文件夹 section",
+              "[Bookmarks]\r\nSubRep=生产/web" in out2_text
+              and "[Bookmarks_1]\r\nSubRep=test" in out2_text)
+        db3 = mobaxterm.read_mobaxterm(out2, master)
+        check("MobaXterm 多文件夹往返",
+              {c.name: c.group for c in db3.connections} == {
+                  "web1": "生产/web", "v1": "test", "legacy": "生产/web"}
+              and next(c for c in db3.connections if c.name == "web1").key_path == "/keys/id_rsa")
+
+
+def run() -> int:
+    print("== selftest ==")
+    test_redb_and_nyaterm()
+    test_meatshell()
+    test_oxideterm()
+    test_uniterm()
+    test_mobaxterm()
+    print()
+    if FAILURES:
+        print(f"selftest 失败 {len(FAILURES)} 项: {FAILURES}")
+        return 1
+    print("selftest 全部通过")
+    return 0

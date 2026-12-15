@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""tmigrate: 终端工具会话库互转 CLI。
+
+用法:
+  tmigrate.py convert --from meatshell --from-path <目录或文件>
+                      --to oxideterm  --to-path <目录或文件>
+                      [--secret-key <secret.key>]      # MeatShell 解密密钥
+                      [--oxide-passphrase <口令>]      # .oxide 档案包导出口令
+                      [--moba-master-password <主密码>] # MobaXterm 密码解密
+                      [--export-keys <目录>]           # 内联私钥导出目录
+  tmigrate.py probe --format <fmt> --path <路径>        # 只读探测, 不写任何文件
+  tmigrate.py selftest                                  # 内置回归测试
+
+格式: meatshell / oxideterm / uniterm / mobaxterm / nyaterm
+  nyaterm 仅支持作为源 (只读); 其余四者可读可写。
+
+依赖: cryptography (密码解密封装), msgpack + argon2-cffi (仅 .oxide 档案包需要)。
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from formats import meatshell, mobaxterm, nyaterm, oxideterm, uniterm  # noqa: E402
+from ir import IRDatabase  # noqa: E402
+
+FORMATS = ("meatshell", "oxideterm", "uniterm", "mobaxterm", "nyaterm")
+
+
+def do_read(fmt: str, path: str, args: argparse.Namespace) -> IRDatabase:
+    if fmt == "meatshell":
+        return meatshell.read_meatshell(path, args.secret_key)
+    if fmt == "oxideterm":
+        return oxideterm.read_oxideterm(path, args.oxide_passphrase)
+    if fmt == "uniterm":
+        return uniterm.read_uniterm(path)
+    if fmt == "mobaxterm":
+        return mobaxterm.read_mobaxterm(path, args.moba_master_password)
+    if fmt == "nyaterm":
+        return nyaterm.read_nyaterm(path)
+    raise ValueError(f"未知格式: {fmt}")
+
+
+def do_write(fmt: str, db: IRDatabase, path: str, args: argparse.Namespace) -> None:
+    if fmt == "meatshell":
+        out = meatshell.write_meatshell(db, path)
+        db.report.info(f"输出: {out}  下一步: meatshell cli import {out} --dry-run")
+    elif fmt == "oxideterm":
+        oxideterm.write_oxideterm(db, path, export_keys=args.export_keys)
+    elif fmt == "uniterm":
+        out = uniterm.write_uniterm(db, path)
+        db.report.info(f"输出: {out}  替换 uniTerm connections.json 前请先备份")
+    elif fmt == "mobaxterm":
+        out = mobaxterm.write_mobaxterm(db, path)
+        db.report.info(f"输出: {out}  导入方式: MobaXterm 会话管理器 -> 导入 ini")
+    elif fmt == "nyaterm":
+        raise ValueError("NyaTerm 仅支持作为源 (只读), 不支持写入")
+    else:
+        raise ValueError(f"未知格式: {fmt}")
+
+
+def cmd_convert(args: argparse.Namespace) -> int:
+    if args.to == "nyaterm":
+        print("错误: NyaTerm 仅支持作为源 (只读)", file=sys.stderr)
+        return 2
+    try:
+        db = do_read(args.frm, args.from_path, args)
+        if not db.connections:
+            print("错误: 源中没有可迁移的连接", file=sys.stderr)
+            print(db.report.dump(), file=sys.stderr)
+            return 2
+        do_write(args.to, db, args.to_path, args)
+    except (ValueError, FileNotFoundError) as exc:
+        print(f"错误: {exc}", file=sys.stderr)
+        return 2
+    print("\n== 迁移报告 ==")
+    print(db.report.dump())
+    return 0
+
+
+def cmd_probe(args: argparse.Namespace) -> int:
+    try:
+        db = do_read(args.format, args.path, args)
+    except (ValueError, FileNotFoundError) as exc:
+        print(f"错误: {exc}", file=sys.stderr)
+        return 2
+    print(f"{args.format}: 读入 {len(db.connections)} 条连接")
+    print(db.report.dump())
+    return 0
+
+
+def cmd_selftest(_: argparse.Namespace) -> int:
+    from selftest import run
+    return run()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="终端工具会话库互转")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    pc = sub.add_parser("convert", help="格式间转换")
+    pc.add_argument("--from", dest="frm", required=True, choices=FORMATS)
+    pc.add_argument("--from-path", required=True)
+    pc.add_argument("--to", dest="to", required=True, choices=FORMATS)
+    pc.add_argument("--to-path", required=True)
+    pc.add_argument("--secret-key", default=None, help="MeatShell secret.key (默认自动查找)")
+    pc.add_argument("--oxide-passphrase", default=None, help=".oxide 档案包导出口令")
+    pc.add_argument("--moba-master-password", default=None, help="MobaXterm 主密码 (解密用)")
+    pc.add_argument("--export-keys", default=None, help="内联私钥导出目录")
+    pc.set_defaults(func=cmd_convert)
+
+    pp = sub.add_parser("probe", help="只读探测源文件")
+    pp.add_argument("--format", required=True, choices=FORMATS)
+    pp.add_argument("--path", required=True)
+    pp.add_argument("--secret-key", default=None)
+    pp.add_argument("--oxide-passphrase", default=None)
+    pp.add_argument("--moba-master-password", default=None)
+    pp.set_defaults(func=cmd_probe)
+
+    ps = sub.add_parser("selftest", help="内置回归测试")
+    ps.set_defaults(func=cmd_selftest)
+
+    args = parser.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
