@@ -1,0 +1,58 @@
+name: gui-build
+
+on:
+  push:
+    branches: [main]
+    paths: ["**.py", ".github/workflows/gui.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install deps
+        run: |
+          pip install cryptography argon2-cffi msgpack pyinstaller
+          python tmigrate.py selftest
+
+      - name: Build exe
+        run: >
+          pyinstaller --onefile --noconsole --name tmigrate-gui
+          --hidden-import cryptography.hazmat.primitives.ciphers.aead
+          --hidden-import cryptography.hazmat.decrepit.ciphers.modes
+          gui.py
+
+      - name: Smoke test exe
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath dist/tmigrate-gui.exe -ArgumentList "--no-browser","--port","18476" -PassThru
+          Start-Sleep -Seconds 6
+          $r = Invoke-WebRequest -Uri "http://127.0.0.1:18476/" -UseBasicParsing
+          if ($r.StatusCode -ne 200 -or $r.Content -notmatch "tmigrate") { throw "exe smoke test failed" }
+          Stop-Process -Id $p.Id -Force
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tmigrate-gui
+          path: dist/tmigrate-gui.exe
+          if-no-files-found: error
+
+      - name: Cleanup old runs
+        if: always()
+        shell: pwsh
+        run: |
+          gh run list --repo $env:GITHUB_REPOSITORY --workflow gui-build `
+            --limit 30 --json databaseId --jq '.[].databaseId' | Select-Object -Skip 10 | ForEach-Object {
+            gh run delete $_ --repo $env:GITHUB_REPOSITORY 2>$null }
+        env:
+          GH_TOKEN: ${{ github.token }}

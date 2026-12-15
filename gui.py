@@ -1,0 +1,451 @@
+#!/usr/bin/env python3
+"""tmigrate GUI: 本地 Web 图形界面。
+
+仅监听 127.0.0.1, 凭据只在页面与本机服务间传输, 不落日志不回显。
+API: /api/browse (目录浏览) / /api/scan (读入预览) / /api/convert (勾选迁移)。
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import os
+import string
+import sys
+import tempfile
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+if not getattr(sys, "frozen", False):  # onefile exe 下 __file__ 指向临时解压目录, 跳过
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from ir import IRDatabase, Report  # noqa: E402
+from tmigrate import FORMATS, do_read, do_write  # noqa: E402
+
+# 各 writer 支持的协议集 (用于前端标记"目标不支持"; 最终以 writer 报告为准)
+WRITER_PROTOCOLS = {
+    "meatshell": {"ssh", "rdp", "telnet", "serial", "local"},
+    "oxideterm": {"ssh", "rdp"},
+    "uniterm": {"ssh", "rdp", "vnc", "telnet", "serial", "local", "mosh", "ftp", "db"},
+    "mobaxterm": {"ssh", "telnet", "rdp", "vnc"},
+}
+BODY_LIMIT = 10 * 1024 * 1024
+LOG_FILE = Path(tempfile.gettempdir()) / "tmigrate-gui.log"
+
+
+def _win_drives() -> list[dict]:
+    return [{"name": f"{d}:\\", "path": f"{d}:\\", "is_dir": True}
+            for d in string.ascii_uppercase if os.path.exists(f"{d}:\\")]
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "tmigrate-gui/1.0"
+
+    def log_message(self, *args) -> None:  # 静默: 请求行可能含路径凭据参数
+        pass
+
+    # ------------------------------------------------------------ 基础设施
+    def _send_json(self, obj: dict, status: int = 200) -> None:
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_body(self) -> dict:
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > BODY_LIMIT:
+            raise ValueError("请求体过大")
+        return json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+
+    def _host_ok(self) -> bool:
+        host = (self.headers.get("Host") or "").lower()
+        port = self.server.server_port
+        return host in (f"127.0.0.1:{port}", f"localhost:{port}")
+
+    def do_GET(self) -> None:  # noqa: N802
+        if not self._host_ok():
+            self._send_json({"error": "forbidden"}, 403)
+            return
+        if self.path == "/":
+            body = _HTML.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self._send_json({"error": "not found"}, 404)
+
+    def do_POST(self) -> None:  # noqa: N802
+        if not self._host_ok():
+            self._send_json({"error": "forbidden"}, 403)
+            return
+        try:
+            req = self._read_body()
+            if self.path == "/api/browse":
+                self._send_json(self.api_browse(req))
+            elif self.path == "/api/scan":
+                self._send_json(self.api_scan(req))
+            elif self.path == "/api/convert":
+                self._send_json(self.api_convert(req))
+            else:
+                self._send_json({"error": "not found"}, 404)
+        except (ValueError, FileNotFoundError, PermissionError, OSError) as exc:
+            self._send_json({"error": str(exc)}, 400)
+        except json.JSONDecodeError:
+            self._send_json({"error": "请求体不是合法 JSON"}, 400)
+
+    # ------------------------------------------------------------ API
+    def api_browse(self, req: dict) -> dict:
+        raw = (req.get("path") or "").strip()
+        if not raw:
+            entries = _win_drives() if os.name == "nt" else []
+            if not entries:
+                raw = "/"
+            else:
+                return {"path": "", "parent": "", "entries": entries}
+        p = Path(os.path.expandvars(raw)).expanduser()
+        if not p.exists():
+            raise ValueError(f"路径不存在: {p}")
+        if not p.is_dir():
+            p = p.parent
+        entries = []
+        try:
+            it = sorted(p.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower()))
+        except PermissionError as exc:
+            raise ValueError(f"无权限读取目录: {p}") from exc
+        for e in it:
+            if e.name.startswith("$"):  # Windows 卷影/回收站类伪目录
+                continue
+            is_dir = e.is_dir()
+            if not is_dir and e.suffix.lower() not in (
+                    ".json", ".ini", ".redb", ".zip", ".key", ".oxide", ".cfg"):
+                continue  # 只列目录与候选数据文件
+            entries.append({"name": e.name + ("/" if is_dir else ""),
+                            "path": str(e), "is_dir": is_dir})
+        parent = str(p.parent) if p.parent != p else ""
+        return {"path": str(p), "parent": parent, "entries": entries}
+
+    def api_scan(self, req: dict) -> dict:
+        fmt, path = req.get("format", ""), (req.get("path") or "").strip()
+        if fmt not in FORMATS:
+            raise ValueError(f"未知格式: {fmt}")
+        if not path:
+            raise ValueError("路径为空")
+        ns = argparse.Namespace(
+            secret_key=(req.get("secret_key") or "").strip() or None,
+            oxide_passphrase=(req.get("oxide_passphrase") or "").strip() or None,
+            moba_master_password=(req.get("moba_master_password") or "").strip() or None,
+            export_keys=None)
+        db = do_read(fmt, path, ns)
+        conns = [{"id": c.id, "name": c.name, "protocol": c.protocol,
+                  "host": c.host, "port": c.port, "username": c.username,
+                  "auth_type": c.auth_type, "group": c.group,
+                  "jump_ref": c.jump_ref, "password_available": c.password_available,
+                  "has_key": bool(c.key_content or c.key_path),
+                  "proxy": c.proxy is not None, "tunnels": len(c.tunnels)}
+                 for c in db.connections]
+        return {"connections": conns, "report": [list(t) for t in db.report.items],
+                "writer_protocols": {k: sorted(v) for k, v in WRITER_PROTOCOLS.items()}}
+
+    def api_convert(self, req: dict) -> dict:
+        fmt, path = req.get("format", ""), (req.get("path") or "").strip()
+        target = req.get("target", "")
+        target_path = (req.get("target_path") or "").strip()
+        ids = set(req.get("ids") or [])
+        if fmt not in FORMATS or target not in WRITER_PROTOCOLS:
+            raise ValueError("未知格式")
+        if target == "nyaterm":
+            raise ValueError("NyaTerm 仅支持作为源 (只读)")
+        if not path or not target_path:
+            raise ValueError("源/目标路径为空")
+        if not ids:
+            raise ValueError("未勾选任何连接")
+        ns = argparse.Namespace(
+            secret_key=(req.get("secret_key") or "").strip() or None,
+            oxide_passphrase=(req.get("oxide_passphrase") or "").strip() or None,
+            moba_master_password=(req.get("moba_master_password") or "").strip() or None,
+            export_keys=(req.get("export_keys") or "").strip() or None)
+        db = do_read(fmt, path, ns)
+        picked = [copy.deepcopy(c) for c in db.connections if c.id in ids]
+        if not picked:
+            raise ValueError("勾选的连接在源中不存在")
+        ndb = IRDatabase(connections=picked, report=Report(list(db.report.items)))
+        do_write(target, ndb, target_path, ns)
+        return {"report": [list(t) for t in ndb.report.items], "picked": len(picked)}
+
+
+# ------------------------------------------------------------ 内嵌前端
+_HTML = r"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tmigrate 会话迁移</title>
+<style>
+:root{--bg:#f5f5f7;--card:#fff;--fg:#1d1d1f;--mut:#6e6e73;--line:#e0e0e3;
+--acc:#0a66d0;--ok:#1a7f37;--warn:#b06000;--err:#c0392b;--skip:#8a8a8f}
+@media(prefers-color-scheme:dark){:root{--bg:#161618;--card:#232326;--fg:#e8e8ea;
+--mut:#98989d;--line:#3a3a3e;--acc:#4a9eff;--ok:#4cc06a;--warn:#e0a040;--err:#ef6a5a;--skip:#77777c}}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.5 system-ui,"Segoe UI","Microsoft YaHei",sans-serif;
+background:var(--bg);color:var(--fg)}
+.wrap{max-width:980px;margin:0 auto;padding:20px}
+h1{font-size:20px;margin:0 0 4px}
+.sub{color:var(--mut);font-size:12px;margin-bottom:18px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;
+padding:16px;margin-bottom:14px}
+.card h2{font-size:14px;margin:0 0 12px;color:var(--mut);font-weight:600}
+label{font-size:12px;color:var(--mut);display:block;margin:8px 0 3px}
+input,select{width:100%;padding:7px 9px;border:1px solid var(--line);border-radius:7px;
+background:var(--bg);color:var(--fg);font-size:13px}
+input:focus,select:focus{outline:1px solid var(--acc)}
+.row{display:flex;gap:8px}
+.row>*{flex:1}
+button{padding:8px 16px;border:0;border-radius:7px;background:var(--acc);
+color:#fff;font-size:13px;cursor:pointer}
+button:disabled{opacity:.45;cursor:default}
+button.ghost{background:transparent;color:var(--acc);border:1px solid var(--acc)}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line)}
+th{color:var(--mut);font-weight:600;font-size:12px}
+.badge{display:inline-block;padding:1px 7px;border-radius:9px;font-size:11px;
+border:1px solid var(--line);color:var(--mut)}
+.badge.warn{color:var(--warn);border-color:var(--warn)}
+.badge.no{color:var(--err);border-color:var(--err)}
+.rep{font-family:Consolas,monospace;font-size:12px;white-space:pre-wrap;word-break:break-all}
+.t-ok{color:var(--ok)}.t-warn{color:var(--warn)}.t-skip{color:var(--skip)}.t-err,.t-info{color:var(--acc)}
+#browseDlg{position:fixed;inset:0;background:rgba(0,0,0,.4);display:none;
+align-items:center;justify-content:center}
+#browseDlg.on{display:flex}
+#browseBox{background:var(--card);border-radius:10px;width:min(560px,92vw);
+max-height:70vh;display:flex;flex-direction:column;padding:14px}
+#bList{overflow:auto;flex:1;margin:8px 0}
+#bList div{padding:6px 8px;border-radius:6px;cursor:pointer}
+#bList div:hover{background:var(--bg)}
+#msg{color:var(--err);font-size:12px;min-height:16px;margin:6px 0}
+.step{opacity:.4;pointer-events:none}
+.step.on{opacity:1;pointer-events:auto}
+.hint{font-size:12px;color:var(--warn)}
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>tmigrate 会话迁移</h1>
+<div class="sub">MeatShell / OxideTerm / uniTerm / NyaTerm / MobaXterm · 仅监听 127.0.0.1</div>
+
+<div class="card" id="s1">
+  <h2>① 选择源</h2>
+  <label>源格式</label>
+  <select id="fmt">
+    <option value="meatshell">MeatShell</option>
+    <option value="oxideterm">OxideTerm</option>
+    <option value="uniterm">uniTerm</option>
+    <option value="nyaterm">NyaTerm (只读)</option>
+    <option value="mobaxterm">MobaXterm (ini)</option>
+  </select>
+  <label>路径</label>
+  <div class="row"><input id="srcPath" placeholder="目录或文件路径">
+  <button class="ghost" style="flex:0 0 auto" onclick="browse()">浏览</button></div>
+  <div id="credBox"></div>
+  <div id="msg1"></div>
+  <button onclick="scan()">读入预览</button>
+</div>
+
+<div class="card step" id="s2">
+  <h2>② 预览与勾选 → 选择目标</h2>
+  <div id="scanMsg"></div>
+  <div style="max-height:340px;overflow:auto">
+  <table id="tbl"><thead><tr>
+    <th><input type="checkbox" id="all" onchange="toggleAll()"></th>
+    <th>名称</th><th>协议</th><th>地址</th><th>用户</th><th>分组</th><th>凭据</th>
+  </tr></thead><tbody id="tbody"></tbody></table></div>
+  <div class="row" style="margin-top:12px">
+    <div><label>目标格式</label><select id="tgt" onchange="refilter()">
+      <option value="meatshell">MeatShell</option>
+      <option value="oxideterm">OxideTerm</option>
+      <option value="uniterm">uniTerm</option>
+      <option value="mobaxterm">MobaXterm (ini)</option>
+    </select></div>
+    <div><label>目标路径</label><input id="dstPath"></div>
+  </div>
+  <label>私钥导出目录 (可选, OxideTerm 目标)</label>
+  <input id="expKeys" placeholder="留空则私钥写入 secrets_import.json">
+  <div id="msg2"></div>
+  <div style="margin-top:10px"><button onclick="convert()">执行迁移</button></div>
+</div>
+
+<div class="card step" id="s3">
+  <h2>③ 迁移报告</h2>
+  <div class="rep" id="rep"></div>
+</div>
+</div>
+
+<div id="browseDlg" onclick="if(event.target===this)closeBrowse()">
+<div id="browseBox">
+  <div class="row"><input id="bPath" readonly style="flex:1">
+  <button class="ghost" style="flex:0 0 auto" onclick="bUp()">上级</button></div>
+  <div id="bList"></div>
+  <div class="row"><button style="flex:1" onclick="closeBrowse()">取消</button>
+  <button style="flex:1" id="bSel" onclick="pickDir()">选择当前目录</button></div>
+</div></div>
+
+<script>
+const $=id=>document.getElementById(id);
+let SCAN=null,WP={},CHECKED=new Set(),BROWSING='src';
+const CREDS={
+ meatshell:[['secret_key','secret.key 路径 (可选, 缺失时加密密码置空)']],
+ oxideterm:[['oxide_passphrase','.oxide 档案包口令 (可选)']],
+ mobaxterm:[['moba_master_password','MobaXterm 主密码 (可选, 用于解密密码)']]};
+function credsHtml(){
+  return (CREDS[$('fmt').value]||[]).map(([k,l])=>
+    `<label>${l}</label><input type="password" id="${k}">`).join('');
+}
+$('fmt').onchange=()=>{$('credBox').innerHTML=credsHtml();$('msg1').textContent='';};
+$('credBox').innerHTML=credsHtml();
+async function post(url,req){
+  const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify(req)});
+  const j=await r.json();
+  if(!r.ok)throw new Error(j.error||('HTTP '+r.status));
+  return j;
+}
+async function browse(){
+  BROWSING='src';openBrowse($('srcPath').value);
+}
+async function openBrowse(path){
+  try{
+    const j=await post('/api/browse',{path:path||''});
+    $('bPath').value=j.path||'(盘符根)';
+    $('bSel').disabled=!j.path;
+    $('bList').innerHTML=j.entries.map(e=>
+      `<div data-p="${e.path.replace(/"/g,'&quot;')}" data-d="${e.is_dir?1:0}">${e.name}</div>`).join('')
+      ||'<div style="color:var(--mut)">(空目录)</div>';
+    for(const d of $('bList').children)d.onclick=()=>bEnter(d.dataset.p,d.dataset.d==='1');
+    $('browseDlg').classList.add('on');
+  }catch(err){alert(err.message);}
+}
+function bEnter(p,isDir){ if(isDir)openBrowse(p); else {closeBrowse();$(BROWSING+'Path').value=p;} }
+function bUp(){const c=$('bPath').value;
+  if(!c||c==='(盘符根)'){openBrowse('');return;}
+  fetch('/api/browse',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({path:c})}).then(r=>r.json())
+    .then(j=>openBrowse(j.parent||'')).catch(()=>openBrowse('')); }
+function closeBrowse(){$('browseDlg').classList.remove('on');}
+function pickDir(){const p=$('bPath').value;
+  if(p&&p!=='(盘符根)')$(BROWSING+'Path').value=p;closeBrowse();}
+async function scan(){
+  $('msg1').textContent='';$('msg1').style.color='var(--err)';
+  try{
+    const j=await post('/api/scan',{format:$('fmt').value,path:$('srcPath').value,
+      secret_key:$('secret_key')?.value,oxide_passphrase:$('oxide_passphrase')?.value,
+      moba_master_password:$('moba_master_password')?.value});
+    SCAN=j;WP=j.writer_protocols;CHECKED=new Set(j.connections.map(c=>c.id));
+    $('s2').classList.add('on');
+    const warns=j.report.filter(t=>t[0]==='warn').map(t=>t[1]);
+    $('scanMsg').innerHTML=warns.length?`<div class="hint">${warns.map(esc).join('<br>')}</div>`:'';
+    refilter();window.scrollTo({top:$('s2').offsetTop,behavior:'smooth'});
+  }catch(err){$('msg1').textContent=err.message;}
+}
+function esc(s){const d=document.createElement('div');d.textContent=s;return d.innerHTML;}
+function refilter(){
+  if(!SCAN)return;
+  const tgt=$('tgt').value,ok=new Set(WP[tgt]||[]);
+  $('tbody').innerHTML=SCAN.connections.map(c=>{
+    const sup=ok.has(c.protocol);
+    const cred=c.password_available?'<span class="badge">密码</span>':''
+      +(c.has_key?'<span class="badge">密钥</span>':'')
+      +(!c.password_available&&!c.has_key?'<span class="badge no">无凭据</span>':'');
+    const extra=[c.proxy?'代理':'',c.tunnels?'隧道×'+c.tunnels:'',c.jump_ref?'跳板→'+c.jump_ref:'']
+      .filter(Boolean).map(x=>`<span class="badge">${esc(x)}</span>`).join(' ');
+    return `<tr><td><input type="checkbox" ${CHECKED.has(c.id)?'checked':''}
+      ${sup?'':'disabled'} onchange="ck('${c.id}',this.checked)"></td>
+      <td>${esc(c.name)}${sup?'':' <span class="badge warn">目标不支持'+c.protocol+'</span>'}</td>
+      <td><span class="badge">${esc(c.protocol)}</span></td>
+      <td>${esc(c.host)}:${c.port}</td><td>${esc(c.username)}</td>
+      <td>${esc(c.group)}</td><td>${cred} ${extra}</td></tr>`;
+  }).join('');
+}
+function ck(id,on){on?CHECKED.add(id):CHECKED.delete(id);}
+function toggleAll(){$('all').checked;
+  const tgt=$('tgt').value,ok=new Set(WP[tgt]||[]);
+  for(const c of SCAN.connections)if(ok.has(c.protocol))
+    $('all').checked?CHECKED.add(c.id):CHECKED.delete(c.id);
+  refilter();}
+async function convert(){
+  $('msg2').textContent='';
+  if(!CHECKED.size){$('msg2').textContent='未勾选任何连接';$('msg2').style.color='var(--err)';return;}
+  const names=SCAN.connections.filter(c=>CHECKED.has(c.id)&&c.jump_ref
+    &&!CHECKED.has(c.jump_ref)).map(c=>c.name);
+  if(names.length&&!confirm('以下会话的跳板目标未勾选, 跳板将被丢弃:\n'+names.join(', ')+'\n\n继续?'))return;
+  try{
+    const j=await post('/api/convert',{format:$('fmt').value,path:$('srcPath').value,
+      target:$('tgt').value,target_path:$('dstPath').value,
+      secret_key:$('secret_key')?.value,oxide_passphrase:$('oxide_passphrase')?.value,
+      moba_master_password:$('moba_master_password')?.value,
+      export_keys:$('expKeys').value,ids:[...CHECKED]});
+    $('s3').classList.add('on');
+    $('rep').innerHTML=j.report.map(([t,m])=>`<span class="t-${t}">${t.toUpperCase().padEnd(4)} ${esc(m)}</span>`).join('\n');
+    window.scrollTo({top:$('s3').offsetTop,behavior:'smooth'});
+  }catch(err){$('msg2').textContent=err.message;$('msg2').style.color='var(--err)';}
+}
+</script>
+</body>
+</html>
+"""
+
+
+def main(port: int = 8765, no_browser: bool = False) -> int:
+    server = None
+    for p in (port, 0):  # 占用时退回随机端口
+        try:
+            server = ThreadingHTTPServer(("127.0.0.1", p), Handler)
+            break
+        except OSError:
+            continue
+    assert server is not None
+    url = f"http://127.0.0.1:{server.server_port}/"
+    print(f"tmigrate GUI: {url}  (Ctrl-C 退出)")
+    if not no_browser and not webbrowser.open(url):
+        print("未能自动打开浏览器, 请手动访问上述地址")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+def _cli() -> int:
+    parser = argparse.ArgumentParser(description="tmigrate 本地图形界面")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--no-browser", action="store_true")
+    args = parser.parse_args()
+    return main(port=args.port, no_browser=args.no_browser)
+
+
+def run() -> int:
+    try:
+        return _cli()
+    except Exception as exc:  # --noconsole 下兜底可见
+        try:
+            LOG_FILE.write_text(f"{type(exc).__name__}: {exc}\n", encoding="utf-8")
+            if os.name == "nt":
+                import ctypes
+                ctypes.windll.user32.MessageBoxW(
+                    None, f"tmigrate 启动失败, 已写日志:\n{LOG_FILE}\n\n{exc}",
+                    "tmigrate-gui", 0x10)
+            else:
+                print(f"错误: {exc}", file=sys.stderr)
+        except Exception:
+            pass
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(run())

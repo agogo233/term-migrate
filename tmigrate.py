@@ -10,6 +10,7 @@
                       [--export-keys <目录>]           # 内联私钥导出目录
   tmigrate.py probe --format <fmt> --path <路径>        # 只读探测, 不写任何文件
   tmigrate.py selftest                                  # 内置回归测试
+  tmigrate.py gui [--port 8765] [--no-browser]          # 本地 Web 图形界面
 
 格式: meatshell / oxideterm / uniterm / mobaxterm / nyaterm
   nyaterm 仅支持作为源 (只读); 其余四者可读可写。
@@ -98,6 +99,11 @@ def cmd_selftest(_: argparse.Namespace) -> int:
     return run()
 
 
+def cmd_gui(args: argparse.Namespace) -> int:
+    import gui
+    return gui.main(port=args.port, no_browser=args.no_browser)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="终端工具会话库互转")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -123,6 +129,11 @@ def main() -> int:
 
     ps = sub.add_parser("selftest", help="内置回归测试")
     ps.set_defaults(func=cmd_selftest)
+
+    pg = sub.add_parser("gui", help="本地 Web 图形界面")
+    pg.add_argument("--port", type=int, default=8765)
+    pg.add_argument("--no-browser", action="store_true")
+    pg.set_defaults(func=cmd_gui)
 
     args = parser.parse_args()
     return args.func(args)
