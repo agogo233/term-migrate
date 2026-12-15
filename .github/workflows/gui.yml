@@ -49,8 +49,13 @@ jobs:
               } catch { }
             }
             if (-not $ok) { throw "exe smoke test failed" }
+            # 验证真实退出路径: 调 /api/shutdown 后进程应在超时内自然退出 (非强杀)
+            try { Invoke-WebRequest -Uri "http://127.0.0.1:18476/api/shutdown" -Method Post `
+              -ContentType "application/json" -Body "{}" -UseBasicParsing | Out-Null } catch { }
+            $p.WaitForExit(15000) | Out-Null
+            if (-not $p.HasExited) { throw "exe did not exit via /api/shutdown" }
           } finally {
-            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
           }
 
       - name: Upload artifact

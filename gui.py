@@ -2,7 +2,8 @@
 """tmigrate GUI: 本地 Web 图形界面。
 
 仅监听 127.0.0.1, 凭据只在页面与本机服务间传输, 不落日志不回显。
-API: /api/browse (目录浏览) / /api/scan (读入预览) / /api/convert (勾选迁移)。
+API: /api/browse (目录浏览) / /api/scan (读入预览) / /api/convert (勾选迁移)
+     /api/heartbeat (页面存活心跳) / /api/shutdown (退出)。
 """
 
 from __future__ import annotations
@@ -14,6 +15,8 @@ import os
 import string
 import sys
 import tempfile
+import threading
+import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -33,6 +36,27 @@ WRITER_PROTOCOLS = {
 }
 BODY_LIMIT = 10 * 1024 * 1024
 LOG_FILE = Path(tempfile.gettempdir()) / "tmigrate-gui.log"
+
+# 心跳看门狗: 页面存活期间每 5s ping 一次; 超过 30s 无心跳视为页面已关闭, 自动退出。
+# 首个心跳到达前不计时 (浏览器尚未打开时不误关)。
+HEARTBEAT_TIMEOUT = 30.0
+_last_seen: float | None = None
+_last_seen_lock = threading.Lock()
+_shutdown_started = threading.Event()
+
+
+def _touch_heartbeat() -> None:
+    global _last_seen
+    with _last_seen_lock:
+        _last_seen = time.monotonic()
+
+
+def _trigger_shutdown(server: ThreadingHTTPServer) -> None:
+    """幂等: 只允许触发一次 shutdown (按钮路径与看门狗路径共用)。"""
+    if _shutdown_started.is_set():
+        return
+    _shutdown_started.set()
+    threading.Thread(target=server.shutdown, daemon=True).start()
 
 
 def _win_drives() -> list[dict]:
@@ -98,12 +122,24 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(self.api_scan(req))
             elif self.path == "/api/convert":
                 self._send_json(self.api_convert(req))
+            elif self.path == "/api/heartbeat":
+                self._send_json(self.api_heartbeat(req))
+            elif self.path == "/api/shutdown":
+                self._send_json(self.api_shutdown(req))
             else:
                 self._send_json({"error": "not found"}, 404)
         except Exception as exc:  # 含 RedbError/BadZipFile 等源文件损坏场景
             self._send_json({"error": str(exc) or type(exc).__name__}, 400)
 
     # ------------------------------------------------------------ API
+    def api_heartbeat(self, req: dict) -> dict:
+        _touch_heartbeat()
+        return {"ok": True}
+
+    def api_shutdown(self, req: dict) -> dict:
+        _trigger_shutdown(self.server)  # 先回响应, 线程内再 shutdown
+        return {"ok": True}
+
     def api_browse(self, req: dict) -> dict:
         raw = (req.get("path") or "").strip()
         if not raw:
@@ -290,6 +326,10 @@ max-height:70vh;display:flex;flex-direction:column;padding:14px}
   <h2>③ 迁移报告</h2>
   <div class="rep" id="rep"></div>
 </div>
+
+<div style="text-align:right;margin:6px 0 18px">
+  <button class="ghost" onclick="quitApp()">退出程序</button>
+</div>
 </div>
 
 <div id="browseDlg" onclick="if(event.target===this)closeBrowse()">
@@ -417,10 +457,31 @@ async function convert(){
     window.scrollTo({top:$('s3').offsetTop,behavior:'smooth'});
   }catch(err){$('msg2').textContent=err.message;$('msg2').style.color='var(--err)';}
 }
+// 页面存活心跳: 服务端 30s 无心跳自动退出 (关标签页/崩溃场景); 刷新时新页面接管心跳, 不误退
+setInterval(()=>{fetch('/api/heartbeat',{method:'POST',headers:{'Content-Type':'application/json'},
+  body:'{}',keepalive:true}).catch(()=>{});},5000);
+async function quitApp(){
+  if(!confirm('确定退出 tmigrate 界面程序吗?'))return;
+  try{await post('/api/shutdown',{});}catch(e){}
+  document.body.innerHTML='<div style="max-width:560px;margin:15vh auto;text-align:center;'
+    +'font-family:system-ui,&quot;Microsoft YaHei&quot;,sans-serif">'
+    +'<h2>程序已退出</h2><p style="color:var(--mut)">可以关闭此页面了。</p></div>';
+}
 </script>
 </body>
 </html>
 """
+
+
+def _watchdog(server: ThreadingHTTPServer, interval: float = 2.0) -> None:
+    """页面心跳中断超过 HEARTBEAT_TIMEOUT 则自动退出 (关标签页/崩溃场景)。"""
+    while not _shutdown_started.is_set():
+        time.sleep(interval)
+        with _last_seen_lock:
+            last = _last_seen
+        if last is not None and time.monotonic() - last > HEARTBEAT_TIMEOUT:
+            _trigger_shutdown(server)
+            return
 
 
 def main(port: int = 8765, no_browser: bool = False) -> int:
@@ -432,8 +493,9 @@ def main(port: int = 8765, no_browser: bool = False) -> int:
         except OSError:
             continue
     assert server is not None
+    threading.Thread(target=_watchdog, args=(server,), daemon=True).start()
     url = f"http://127.0.0.1:{server.server_port}/"
-    print(f"tmigrate GUI: {url}  (Ctrl-C 退出)")
+    print(f"tmigrate GUI: {url}  (页面关闭 30s 后自动退出; 页面内可点退出按钮; Ctrl-C 退出)")
     if not no_browser and not webbrowser.open(url):
         print("未能自动打开浏览器, 请手动访问上述地址")
     try:
