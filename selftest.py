@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import json
 import os
@@ -436,6 +437,15 @@ def test_uniterm() -> None:
         check("uniTerm 再读", db2.connections[0].group == "业务"
               and db2.connections[1].options["rdp_smart_sizing"] is True)
 
+        # 勾选子集写入: 悬空 tunnelSSHConnId 被丢弃 + warn
+        subset = IRDatabase(connections=[copy.deepcopy(db.connections[0])])
+        subset.connections[0].jump_ref = "ghost-id"
+        out3 = uniterm.write_uniterm(subset, Path(td) / "out3.json")
+        doc3 = json.loads(out3.read_text(encoding="utf-8"))
+        check("uniTerm 悬空跳板丢弃",
+              "tunnelSSHConnId" not in doc3["connections"][0]
+              and any(t == "warn" and "ghost-id" in m for t, m in subset.report.items))
+
 
 # ---------------------------------------------------------------- MobaXterm
 
@@ -508,6 +518,30 @@ def test_mobaxterm() -> None:
               {c.name: c.group for c in db3.connections} == {
                   "web1": "生产/web", "v1": "test", "legacy": "生产/web"}
               and next(c for c in db3.connections if c.name == "web1").key_path == "/keys/id_rsa")
+
+        # 带主密码写入: [Passwords] 段生成 + 自家 reader 读回密码等价
+        b1.password = "webpw"  # out.ini 无密码段读回为空, 显式补上
+        out3 = mobaxterm.write_mobaxterm(
+            IRDatabase(connections=[b1, IRConnection(id="", name="v2", protocol="rdp",
+                                                     host="r", port=3389, username="adm",
+                                                     password="rdppw", group="t")],
+                      report=db3.report),
+            Path(td) / "out3.ini", master_password=master)
+        out3_text = out3.open(encoding="utf-8", newline="").read()
+        check("MobaXterm 密码段写入", "[Passwords]\r\nssh:22:deploy@10.0.0.1=" in out3_text
+              and "\r\nrdp:3389:adm@r=" in out3_text)
+        db4 = mobaxterm.read_mobaxterm(out3, master)
+        b4 = next(c for c in db4.connections if c.name == "web1")
+        r4 = next(c for c in db4.connections if c.name == "v2")
+        check("MobaXterm 密码往返", b4.password == "webpw" and r4.password == "rdppw")
+        # 不带主密码: 保持无密码行为
+        out4 = mobaxterm.write_mobaxterm(
+            IRDatabase(connections=[IRConnection(id="", name="w", protocol="ssh",
+                                                 host="h", port=22, username="u",
+                                                 password="p", group="g")], report=db4.report),
+            Path(td) / "out4.ini")
+        check("MobaXterm 无主密码不写密码", "[Passwords]" not in
+              out4.open(encoding="utf-8", newline="").read())
 
 
 def run() -> int:

@@ -35,7 +35,7 @@ python3 tmigrate.py gui --no-browser --port 8765
 | OxideTerm | ✓ | ✓ | connections.json; .oxide 档案包只读 |
 | uniTerm | ✓ | ✓ | connections.json (明文密码) |
 | NyaTerm | ✓ | ✗ | nyaterm.redb / 便携 zip 快照, 只读源 |
-| MobaXterm | ✓ | ✓ | MobaXterm.ini [Bookmarks]; 密码解密需主密码 |
+| MobaXterm | ✓ | ✓ | MobaXterm.ini [Bookmarks]; 读/写密码需 `--moba-master-password` (legacy 零 IV 加密写入 [Passwords] 段) |
 
 ## 依赖
 

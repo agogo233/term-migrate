@@ -172,7 +172,9 @@ class Handler(BaseHTTPRequestHandler):
         ns = argparse.Namespace(
             secret_key=(req.get("secret_key") or "").strip() or None,
             oxide_passphrase=(req.get("oxide_passphrase") or "").strip() or None,
-            moba_master_password=(req.get("moba_master_password") or "").strip() or None,
+            # 目标侧主密码 (gui 传 target_moba_master_password) 与源侧共用同一语义
+            moba_master_password=(req.get("moba_master_password")
+                                  or req.get("target_moba_master_password") or "").strip() or None,
             export_keys=(req.get("export_keys") or "").strip() or None)
         db = do_read(fmt, path, ns)
         picked = [copy.deepcopy(c) for c in db.connections if c.id in ids]
@@ -269,7 +271,7 @@ max-height:70vh;display:flex;flex-direction:column;padding:14px}
     <th>名称</th><th>协议</th><th>地址</th><th>用户</th><th>分组</th><th>凭据</th>
   </tr></thead><tbody id="tbody"></tbody></table></div>
   <div class="row" style="margin-top:12px">
-    <div><label>目标格式</label><select id="tgt" onchange="refilter()">
+    <div><label>目标格式</label><select id="tgt" onchange="refilter();tgtHint()">
       <option value="meatshell">MeatShell</option>
       <option value="oxideterm">OxideTerm</option>
       <option value="uniterm">uniTerm</option>
@@ -277,6 +279,7 @@ max-height:70vh;display:flex;flex-direction:column;padding:14px}
     </select></div>
     <div><label>目标路径</label><input id="dstPath"></div>
   </div>
+  <div id="tgtCreds"></div>
   <label>私钥导出目录 (可选, OxideTerm 目标)</label>
   <input id="expKeys" placeholder="留空则私钥写入 secrets_import.json">
   <div id="msg2"></div>
@@ -360,6 +363,12 @@ async function scan(){
   }catch(err){$('msg1').textContent=err.message;}
 }
 function esc(s){const d=document.createElement('div');d.textContent=s;return d.innerHTML;}
+function tgtHint(){
+  if($('tgt').value==='mobaxterm'&&!$('secret_key')&&!$('moba_master_password')){
+    $('tgtCreds').innerHTML='<label>MobaXterm 主密码 (填入则密码加密迁移; 源为 MobaXterm 时请在步骤①填写)</label>'
+      +'<input type="password" id="target_moba_master_password">';
+  }else{$('tgtCreds').innerHTML='';}
+}
 function refilter(){
   if(!SCAN)return;
   const tgt=$('tgt').value,ok=new Set(WP[tgt]||[]);
@@ -399,6 +408,7 @@ async function convert(){
       target:$('tgt').value,target_path:$('dstPath').value,
       secret_key:$('secret_key')?.value,oxide_passphrase:$('oxide_passphrase')?.value,
       moba_master_password:$('moba_master_password')?.value,
+      target_moba_master_password:$('target_moba_master_password')?.value,
       export_keys:$('expKeys').value,ids:[...CHECKED]});
     $('s3').classList.add('on');
     $('rep').innerHTML=j.report.map(([t,m])=>`<span class="t-${t}">${t.toUpperCase().padEnd(4)} ${esc(m)}</span>`).join('\n');

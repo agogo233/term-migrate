@@ -56,8 +56,11 @@ def do_write(fmt: str, db: IRDatabase, path: str, args: argparse.Namespace) -> N
         out = uniterm.write_uniterm(db, path)
         db.report.info(f"输出: {out}  替换 uniTerm connections.json 前请先备份")
     elif fmt == "mobaxterm":
-        out = mobaxterm.write_mobaxterm(db, path)
-        db.report.info(f"输出: {out}  导入方式: MobaXterm 会话管理器 -> 导入 ini")
+        out = mobaxterm.write_mobaxterm(db, path, master_password=args.moba_master_password)
+        out_info = f"输出: {out}  导入方式: MobaXterm 会话管理器 -> 导入 ini"
+        if args.moba_master_password:
+            out_info += "  (密码已按该主密码加密写入)"
+        db.report.info(out_info)
     elif fmt == "nyaterm":
         raise ValueError("NyaTerm 仅支持作为源 (只读), 不支持写入")
     else:
