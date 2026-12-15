@@ -50,8 +50,9 @@ jobs:
             }
             if (-not $ok) { throw "exe smoke test failed" }
             # 验证真实退出路径: 调 /api/shutdown 后进程应在超时内自然退出 (非强杀)
-            try { Invoke-WebRequest -Uri "http://127.0.0.1:18476/api/shutdown" -Method Post `
-              -ContentType "application/json" -Body "{}" -UseBasicParsing | Out-Null } catch { }
+            $sd = Invoke-WebRequest -Uri "http://127.0.0.1:18476/api/shutdown" -Method Post `
+              -ContentType "application/json" -Body "{}" -UseBasicParsing
+            if ($sd.StatusCode -ne 200) { throw "shutdown endpoint returned $($sd.StatusCode)" }
             $p.WaitForExit(15000) | Out-Null
             if (-not $p.HasExited) { throw "exe did not exit via /api/shutdown" }
           } finally {

@@ -53,9 +53,10 @@ def _touch_heartbeat() -> None:
 
 def _trigger_shutdown(server: ThreadingHTTPServer) -> None:
     """幂等: 只允许触发一次 shutdown (按钮路径与看门狗路径共用)。"""
-    if _shutdown_started.is_set():
-        return
-    _shutdown_started.set()
+    with _last_seen_lock:  # 复用同一把锁保证 check-and-set 原子
+        if _shutdown_started.is_set():
+            return
+        _shutdown_started.set()
     threading.Thread(target=server.shutdown, daemon=True).start()
 
 
@@ -458,10 +459,11 @@ async function convert(){
   }catch(err){$('msg2').textContent=err.message;$('msg2').style.color='var(--err)';}
 }
 // 页面存活心跳: 服务端 30s 无心跳自动退出 (关标签页/崩溃场景); 刷新时新页面接管心跳, 不误退
-setInterval(()=>{fetch('/api/heartbeat',{method:'POST',headers:{'Content-Type':'application/json'},
+const HB=setInterval(()=>{fetch('/api/heartbeat',{method:'POST',headers:{'Content-Type':'application/json'},
   body:'{}',keepalive:true}).catch(()=>{});},5000);
 async function quitApp(){
   if(!confirm('确定退出 tmigrate 界面程序吗?'))return;
+  clearInterval(HB);
   try{await post('/api/shutdown',{});}catch(e){}
   document.body.innerHTML='<div style="max-width:560px;margin:15vh auto;text-align:center;'
     +'font-family:system-ui,&quot;Microsoft YaHei&quot;,sans-serif">'
