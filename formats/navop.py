@@ -257,7 +257,10 @@ def write_navop(db: IRDatabase, path: str | Path,
 
 def read_navop(path: str | Path, password: str | None = None) -> IRDatabase:
     """读 navop 迁移包 JSON -> IRDatabase (密码/私钥进 IR, 不认识的类型 skip)。"""
-    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    p = Path(path)
+    if p.is_dir():
+        raise ValueError("navop 迁移包是应用内导出的单个 JSON 文件, 请填具体文件路径")
+    raw = json.loads(p.read_text(encoding="utf-8"))
     version = raw.get("version", 0)
     if version > BUNDLE_VERSION:
         raise ValueError(f"navop 迁移包版本 {version} 高于支持的 {BUNDLE_VERSION}")

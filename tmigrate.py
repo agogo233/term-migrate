@@ -33,6 +33,26 @@ from ir import IRDatabase  # noqa: E402
 
 FORMATS = ("meatshell", "oxideterm", "uniterm", "mobaxterm", "nyaterm", "navop")
 
+# oxideterm 的目标语义是目录 (输出 connections.json/secrets_import.json), 其余为单文件
+DIR_TARGETS = {"oxideterm"}
+FILE_TARGET_HINTS = {"meatshell": "sessions.json", "uniterm": "connections.json",
+                     "mobaxterm": "MobaXterm.ini", "nyaterm": "nyaterm-import.json",
+                     "navop": "navop-import.json"}
+
+
+def _check_target(fmt: str, path: str) -> None:
+    """写前统一预检: 目录/文件语义校验 + 权限错误友好化 (Windows 填目录 -> errno 13)。"""
+    p = Path(path)
+    if fmt in DIR_TARGETS:
+        if p.exists() and not p.is_dir():
+            raise ValueError(f"目标路径 {p} 已存在且不是目录 (OxideTerm 目标应为目录)")
+        return
+    if p.is_dir():
+        raise ValueError(f"目标路径 {p} 是目录, 请填输出文件完整路径"
+                         f" (示例: {p / FILE_TARGET_HINTS[fmt]})")
+    if not p.parent.is_dir():
+        raise ValueError(f"目标目录 {p.parent} 不存在, 请先创建或更换路径")
+
 
 def do_read(fmt: str, path: str, args: argparse.Namespace) -> IRDatabase:
     if fmt == "meatshell":
@@ -51,6 +71,14 @@ def do_read(fmt: str, path: str, args: argparse.Namespace) -> IRDatabase:
 
 
 def do_write(fmt: str, db: IRDatabase, path: str, args: argparse.Namespace) -> None:
+    _check_target(fmt, path)
+    try:
+        _do_write(fmt, db, path, args)
+    except PermissionError as exc:
+        raise ValueError(f"目标路径无写入权限: {exc}") from exc
+
+
+def _do_write(fmt: str, db: IRDatabase, path: str, args: argparse.Namespace) -> None:
     if fmt == "meatshell":
         out = meatshell.write_meatshell(db, path)
         db.report.info(f"输出: {out}  下一步: meatshell cli import {out} --dry-run")

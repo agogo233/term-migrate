@@ -21,6 +21,7 @@ import struct
 import sys
 import tempfile
 import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -746,6 +747,84 @@ def test_nyaterm_write() -> None:
                       for t, m in db.report.items))
 
 
+# ---------------------------------------------------------------- gui 去重与路径预检
+
+def test_gui_singleton_and_paths() -> None:
+    print("== gui 去重与路径预检 ==")
+    import threading
+
+    import tmigrate as tm
+    import gui as g
+    from formats import navop
+
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        (d / "adir").mkdir()
+        # 写前预检: 文件型目标填目录 -> 拒绝并给出示例文件名
+        try:
+            tm._check_target("navop", str(d / "adir"))
+            check("目标目录拒绝 navop", False)
+        except ValueError as exc:
+            check("目标目录拒绝 navop", "navop-import.json" in str(exc))
+        try:
+            tm._check_target("uniterm", str(d / "adir"))
+            check("目标目录拒绝 uniterm", False)
+        except ValueError:
+            check("目标目录拒绝 uniterm", True)
+        try:
+            tm._check_target("navop", str(d / "no-such-dir" / "x.json"))
+            check("目标父目录不存在拒绝", False)
+        except ValueError:
+            check("目标父目录不存在拒绝", True)
+        # oxideterm 目标语义是目录: 目录 OK, 已存在文件拒绝
+        try:
+            tm._check_target("oxideterm", str(d / "adir"))
+            f = d / "afile"
+            f.write_text("x", encoding="utf-8")
+            tm._check_target("oxideterm", str(f))
+            check("oxideterm 目录语义", False)
+        except ValueError:
+            check("oxideterm 目录语义", True)
+        # 源端: navop 填目录 -> 友好报错 (Windows 下原为 errno 13 Permission denied)
+        try:
+            navop.read_navop(str(d / "adir"))
+            check("navop 源目录报错", False)
+        except ValueError as exc:
+            check("navop 源目录报错", "单个 JSON" in str(exc))
+
+    # 单实例去重: 特征探测 / raise 复用 / 续心跳 / 无关服务不误判
+    server = ThreadingHTTPServer(("127.0.0.1", 0), g.Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    class _OtherHandler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            body = b'{"tool":"other"}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        def log_message(self, *a) -> None:  # 静音
+            pass
+    other = ThreadingHTTPServer(("127.0.0.1", 0), _OtherHandler)
+    threading.Thread(target=other.serve_forever, daemon=True).start()
+    try:
+        check("ping 特征识别", g._probe_existing(server.server_port))
+        check("无关服务不误判", not g._probe_existing(other.server_port))
+        opened: list[str] = []
+        orig_open = g.webbrowser.open
+        g.webbrowser.open = lambda url: opened.append(url) or True
+        try:
+            ok = g._raise_existing(server.server_port)
+            check("raise 复用实例开新页", ok and len(opened) == 1
+                  and opened[0].endswith(f":{server.server_port}/"))
+            with g._last_seen_lock:
+                check("raise 续心跳", g._last_seen is not None)
+        finally:
+            g.webbrowser.open = orig_open
+    finally:
+        server.shutdown()
+        other.shutdown()
+
+
 def run() -> int:
     print("== selftest ==")
     test_redb_and_nyaterm()
@@ -755,6 +834,7 @@ def run() -> int:
     test_mobaxterm()
     test_navop()
     test_nyaterm_write()
+    test_gui_singleton_and_paths()
     print()
     if FAILURES:
         print(f"selftest 失败 {len(FAILURES)} 项: {FAILURES}")

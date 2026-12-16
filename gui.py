@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 import webbrowser
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -106,6 +107,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(body)
+        elif self.path == "/api/ping":
+            self._send_json({"tool": "tmigrate-gui"})
         else:
             self._send_json({"error": "not found"}, 404)
 
@@ -127,6 +130,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(self.api_convert(req))
             elif self.path == "/api/heartbeat":
                 self._send_json(self.api_heartbeat(req))
+            elif self.path == "/api/raise":
+                self._send_json(self.api_raise(req))
             elif self.path == "/api/shutdown":
                 self._send_json(self.api_shutdown(req))
             else:
@@ -137,6 +142,13 @@ class Handler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------ API
     def api_heartbeat(self, req: dict) -> dict:
         _touch_heartbeat()
+        return {"ok": True}
+
+    def api_raise(self, req: dict) -> dict:
+        """单实例去重: 第二次启动时在已有实例上打开新页面 (顺带续心跳, 覆盖自杀窗口)。"""
+        _touch_heartbeat()
+        url = f"http://127.0.0.1:{self.server.server_port}/"
+        threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
         return {"ok": True}
 
     def api_shutdown(self, req: dict) -> dict:
@@ -369,8 +381,10 @@ $('fmt').onchange=()=>{
 };
 $('credBox').innerHTML=credsHtml();
 async function post(url,req){
-  const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify(req)});
+  let r;
+  try{r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify(req)});}
+  catch(e){throw new Error('无法连接本地服务 (进程可能已退出), 请重新启动 tmigrate');}
   const j=await r.json();
   if(!r.ok)throw new Error(j.error||('HTTP '+r.status));
   return j;
@@ -472,12 +486,16 @@ async function convert(){
     window.scrollTo({top:$('s3').offsetTop,behavior:'smooth'});
   }catch(err){$('msg2').textContent=err.message;$('msg2').style.color='var(--err)';}
 }
-// 页面存活心跳: 服务端 30s 无心跳自动退出 (关标签页/崩溃场景); 刷新时新页面接管心跳, 不误退
-const HB=setInterval(()=>{fetch('/api/heartbeat',{method:'POST',headers:{'Content-Type':'application/json'},
-  body:'{}',keepalive:true}).catch(()=>{});},5000);
+// 页面存活心跳: 服务端 30s 无心跳自动退出 (关标签页/崩溃场景); 刷新时新页面接管心跳, 不误退。
+// 心跳跑在 Web Worker 里: 后台/最小化标签页的 setInterval 会被浏览器节流到 1/min 导致误杀,
+// worker 定时器不被节流; 关页面 -> worker 随页面销毁 -> 心跳停止 -> 30s 自杀语义不变。
+const HB=(()=>{const src=`setInterval(()=>{fetch('/api/heartbeat',{method:'POST',
+  headers:{'Content-Type':'application/json'},body:'{}'}).catch(()=>{});},5000);`;
+  const w=new Worker(URL.createObjectURL(new Blob([src],{type:'application/javascript'})));
+  return w;})();
 async function quitApp(){
   if(!confirm('确定退出 tmigrate 界面程序吗?'))return;
-  clearInterval(HB);
+  HB.terminate();
   try{await post('/api/shutdown',{});}catch(e){}
   document.body.innerHTML='<div style="max-width:560px;margin:15vh auto;text-align:center;'
     +'font-family:system-ui,&quot;Microsoft YaHei&quot;,sans-serif">'
@@ -500,7 +518,38 @@ def _watchdog(server: ThreadingHTTPServer, interval: float = 2.0) -> None:
             return
 
 
+def _probe_existing(port: int) -> bool:
+    """探测目标端口上是否已有 tmigrate GUI 实例 (特征响应, 无关程序占用不误判)。"""
+    try:
+        with urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/api/ping", timeout=0.5) as resp:
+            return "tmigrate-gui" in resp.read(200).decode("utf-8", "replace")
+    except OSError:
+        return False
+
+
+def _raise_existing(port: int) -> bool:
+    """通知已有实例打开新浏览器页面; 失败 (实例恰在自杀窗口内退出) 返回 False。"""
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/api/raise",
+                                     data=b"{}", method="POST",
+                                     headers={"Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=2).read()
+        return True
+    except OSError:
+        return False
+
+
 def main(port: int = 8765, no_browser: bool = False) -> int:
+    if _probe_existing(port):
+        url = f"http://127.0.0.1:{port}/"
+        if no_browser:
+            print(f"已有 tmigrate GUI 实例运行于 {url}")
+            return 0
+        if _raise_existing(port):
+            print(f"已有 tmigrate GUI 实例运行, 已在其上打开新页面: {url}")
+            return 0
+        # raise 失败 (实例恰在自杀窗口内退出) -> 落回正常自启动
     server = None
     for p in (port, 0):  # 占用时退回随机端口
         try:
