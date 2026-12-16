@@ -7,15 +7,16 @@
                       [--secret-key <secret.key>]      # MeatShell 解密密钥
                       [--oxide-passphrase <口令>]      # .oxide 档案包导出口令
                       [--moba-master-password <主密码>] # MobaXterm 密码解密
+                      [--navop-password <密码>]        # Navop 迁移包密码 (读加密包/写加密包)
                       [--export-keys <目录>]           # 内联私钥导出目录
   tmigrate.py probe --format <fmt> --path <路径>        # 只读探测, 不写任何文件
   tmigrate.py selftest                                  # 内置回归测试
   tmigrate.py gui [--port 8765] [--no-browser]          # 本地 Web 图形界面
 
-格式: meatshell / oxideterm / uniterm / mobaxterm / nyaterm
-  nyaterm 仅支持作为源 (只读); 其余四者可读可写。
+格式: meatshell / oxideterm / uniterm / mobaxterm / nyaterm / navop
+  nyaterm 仅支持作为源 (只读); navop 基于迁移包 JSON (读端需先在 navop 应用内导出)。
 
-依赖: cryptography (密码解密封装), msgpack + argon2-cffi (仅 .oxide 档案包需要)。
+依赖: cryptography + argon2-cffi (加密格式解密封装, 含 .oxide 档案包与 navop 迁移包), msgpack (仅 .oxide 档案包)。
 """
 
 from __future__ import annotations
@@ -26,10 +27,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from formats import meatshell, mobaxterm, nyaterm, oxideterm, uniterm  # noqa: E402
+from formats import meatshell, mobaxterm, navop, nyaterm, oxideterm, uniterm  # noqa: E402
 from ir import IRDatabase  # noqa: E402
 
-FORMATS = ("meatshell", "oxideterm", "uniterm", "mobaxterm", "nyaterm")
+FORMATS = ("meatshell", "oxideterm", "uniterm", "mobaxterm", "nyaterm", "navop")
 
 
 def do_read(fmt: str, path: str, args: argparse.Namespace) -> IRDatabase:
@@ -43,6 +44,8 @@ def do_read(fmt: str, path: str, args: argparse.Namespace) -> IRDatabase:
         return mobaxterm.read_mobaxterm(path, args.moba_master_password)
     if fmt == "nyaterm":
         return nyaterm.read_nyaterm(path)
+    if fmt == "navop":
+        return navop.read_navop(path, args.navop_password)
     raise ValueError(f"未知格式: {fmt}")
 
 
@@ -63,6 +66,11 @@ def do_write(fmt: str, db: IRDatabase, path: str, args: argparse.Namespace) -> N
         db.report.info(out_info)
     elif fmt == "nyaterm":
         raise ValueError("NyaTerm 仅支持作为源 (只读), 不支持写入")
+    elif fmt == "navop":
+        out = navop.write_navop(db, path, export_password=args.navop_password)
+        extra = ("  (加密包: 导入时填同一密码; 目标端需已设主密钥)"
+                 if args.navop_password else "  (明文降级: 导入端无需密码)")
+        db.report.info(f"输出: {out}  导入方式: navop 设置 -> 迁移 -> 导入连接, 选择此 JSON{extra}")
     else:
         raise ValueError(f"未知格式: {fmt}")
 
@@ -119,6 +127,7 @@ def main() -> int:
     pc.add_argument("--secret-key", default=None, help="MeatShell secret.key (默认自动查找)")
     pc.add_argument("--oxide-passphrase", default=None, help=".oxide 档案包导出口令")
     pc.add_argument("--moba-master-password", default=None, help="MobaXterm 主密码 (读写共用; 源/目标同口令, 导入端须设为同一个)")
+    pc.add_argument("--navop-password", default=None, help="Navop 迁移包密码 (读: 解 v3 加密包; 写: 加密导出密码, 缺省明文降级)")
     pc.add_argument("--export-keys", default=None, help="内联私钥导出目录")
     pc.set_defaults(func=cmd_convert)
 
@@ -128,6 +137,7 @@ def main() -> int:
     pp.add_argument("--secret-key", default=None)
     pp.add_argument("--oxide-passphrase", default=None)
     pp.add_argument("--moba-master-password", default=None)
+    pp.add_argument("--navop-password", default=None)
     pp.set_defaults(func=cmd_probe)
 
     ps = sub.add_parser("selftest", help="内置回归测试")

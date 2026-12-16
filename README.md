@@ -1,9 +1,11 @@
 # term-migrate
 
-终端/SSH 工具会话库互转: MeatShell / OxideTerm / uniTerm / NyaTerm / MobaXterm。
+终端/SSH 工具会话库互转: MeatShell / OxideTerm / uniTerm / NyaTerm / MobaXterm / Navop。
 
 架构: IR 中间表示 + 各工具 reader/writer 适配器。协议降级发生在 writer 端
-(不支持的协议跳过并记录到报告), NyaTerm 仅支持作为源 (只读)。
+(不支持的协议跳过并记录到报告)。NyaTerm 仅支持作为源 (只读);
+Navop 基于其原生迁移包 JSON (读端需先在 navop 应用内「导出连接」, 写端产物经
+navop「设置 → 迁移 → 导入连接」入库)。
 
 ## CLI 用法
 
@@ -16,7 +18,13 @@ python3 tmigrate.py selftest
 
 可选参数: `--secret-key <secret.key>` (MeatShell 解密)、`--oxide-passphrase <口令>`
 (.oxide 档案包)、`--moba-master-password <主密码>` (MobaXterm 密码解密)、
+`--navop-password <密码>` (Navop 迁移包密码: 读 v3 加密包 / 写加密包, 缺省明文降级)、
 `--export-keys <目录>` (内联私钥导出)。
+
+Navop 读写均面向其原生「迁移包 JSON」: 读端路径填 navop 应用内
+(主页工具栏 → 导出连接) 导出的 JSON; 写端产物填 navop「设置 → 迁移 → 导入连接」
+(加密包需填同一密码, 目标端须已设置主密钥; 导入到全量 navop 或 navop-shell,
+navop-data 不收终端类型)。
 
 ## 图形界面 (GUI)
 
@@ -36,10 +44,12 @@ python3 tmigrate.py gui --no-browser --port 8765
 | uniTerm | ✓ | ✓ | connections.json (明文密码) |
 | NyaTerm | ✓ | ✗ | nyaterm.redb / 便携 zip 快照, 只读源 |
 | MobaXterm | ✓ | ✓ | MobaXterm.ini [Bookmarks]; 读/写密码需 `--moba-master-password` (legacy 零 IV 加密写入 [Passwords] 段) |
+| Navop | ✓ | ✓ | 原生迁移包 JSON (v3); 加密包需 `--navop-password` (Argon2id + AES-256-GCM), 无密码明文降级; telnet 凭据走包内钥匙串 |
 
 ## 依赖
 
-`cryptography` (必需); `argon2-cffi` + `msgpack` (仅读 .oxide 档案包需要)。
+`cryptography` (必需); `argon2-cffi` (.oxide 档案包与 navop 迁移包需要);
+`msgpack` (仅 .oxide 档案包)。三者缺失时对应格式用例自动 SKIP。
 
 ## Windows 单文件版
 

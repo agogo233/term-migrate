@@ -6,6 +6,7 @@
   3. OxideTerm: connections.json 写/读往返 + .oxide v2 容器解码
   4. uniTerm: 写/读往返
   5. MobaXterm: 真实 Bookmarks 样例 (UTF-16LE + 密码加密) 解密读取 + 写/读往返
+  6. Navop: 迁移包 JSON v3 加密/明文降级 写->读 往返 + 错密码/缺密码拒收 + v2 ENC: 置空
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from formats import meatshell, mobaxterm, nyaterm, oxideterm, uniterm
+from formats import meatshell, mobaxterm, navop, nyaterm, oxideterm, uniterm
 from ir import IRConnection, IRDatabase, IRProxy, IRTunnel
 from redb_reader import PageNumber, RedbFile
 
@@ -561,6 +562,114 @@ def test_mobaxterm() -> None:
               and any(t == "warn" and "不同密码" in m for t, m in db5.report.items))
 
 
+# ---------------------------------------------------------------- navop
+
+def test_navop() -> None:
+    print("== navop ==")
+    try:
+        import argon2  # noqa: F401
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # noqa: F401
+    except ImportError:
+        print("  SKIP  navop (缺 argon2-cffi/cryptography)")
+        return
+
+    def mkdb() -> IRDatabase:
+        db = IRDatabase()
+        db.add(IRConnection(id="", name="pw", protocol="ssh", host="a", port=22,
+                            username="root", password="P1", group="ops", notes="note-pw"))
+        db.add(IRConnection(id="", name="keyc", protocol="ssh", host="b", port=22,
+                            username="u", auth_type="key", key_content="FAKEKEY",
+                            password="keypass", group="ops"))
+        db.add(IRConnection(id="", name="keyp", protocol="ssh", host="b2", port=22,
+                            username="u", auth_type="key", key_path="/k/ed25519",
+                            password="kpass"))
+        db.add(IRConnection(id="", name="agent", protocol="ssh", host="c", port=2222,
+                            username="ag", auth_type="agent"))
+        db.add(IRConnection(id="", name="w2k", protocol="rdp", host="d", port=3389,
+                            username="adm", password="rpw", domain="CORP"))
+        db.add(IRConnection(id="", name="v1", protocol="vnc", host="e", port=5900,
+                            username="vu", password="vpw"))
+        db.add(IRConnection(id="", name="tnet", protocol="telnet", host="f", port=23,
+                            username="tu", password="tpw", group="ops"))
+        db.add(IRConnection(id="", name="com1", protocol="serial", host="COM3",
+                            port=115200))
+        db.add(IRConnection(id="", name="ftps", protocol="ftp", host="g", port=21,
+                            username="fu", password="fpw"))
+        db.add(IRConnection(id="", name="loc", protocol="local"))
+        db.add(IRConnection(id="", name="msh", protocol="mosh", host="h"))
+        return db
+
+    with tempfile.TemporaryDirectory() as td:
+        # 加密包: 写 -> 读 (同密码)
+        f1 = Path(td) / "n1.json"
+        dbw = mkdb()
+        navop.write_navop(dbw, f1, export_password="exp")
+        raw1 = json.loads(f1.read_text(encoding="utf-8"))
+        vis = [c for c in raw1["connections"]]
+        ssh_pw = next(c for c in vis if c["name"] == "pw")
+        check("Navop 加密包结构",
+              "encrypted_credentials" in raw1
+              and raw1["encrypted_credentials"]["format"] == navop.CREDENTIALS_FORMAT
+              and raw1["version"] == 3)
+        check("Navop 可见 params 脱敏",
+              "P1" not in json.dumps(vis, ensure_ascii=False)
+              and json.loads(ssh_pw["params"])["auth_method"]["Password"]["password"] == "")
+        db2 = navop.read_navop(f1, "exp")
+        by = {c.name: c for c in db2.connections}
+        check("Navop ssh 密码往返", by["pw"].password == "P1" and by["pw"].group == "ops"
+              and by["pw"].notes == "note-pw" and by["pw"].password_available)
+        check("Navop 私钥+口令往返", by["keyc"].key_content == "FAKEKEY"
+              and by["keyc"].password == "keypass" and by["keyc"].auth_type == "key")
+        check("Navop key_path 往返", by["keyp"].key_path == "/k/ed25519"
+              and by["keyp"].password == "kpass" and by["keyp"].auth_type == "key")
+        check("Navop agent", by["agent"].auth_type == "agent" and by["agent"].port == 2222)
+        check("Navop rdp/vnc", by["w2k"].domain == "CORP" and by["w2k"].password == "rpw"
+              and by["v1"].protocol == "vnc" and by["v1"].password == "vpw")
+        check("Navop telnet 钥匙串往返", by["tnet"].username == "tu"
+              and by["tnet"].password == "tpw")
+        check("Navop serial/ftp", by["com1"].host == "COM3" and by["com1"].port == 115200
+              and by["ftps"].password == "fpw")
+        check("Navop 协议 skip", "loc" not in by and "msh" not in by
+              and any(t == "skip" for t, _ in dbw.report.items))
+        try:
+            navop.read_navop(f1, "wrong")
+            check("Navop 错密码应失败", False)
+        except ValueError:
+            check("Navop 错密码应失败", True)
+        try:
+            navop.read_navop(f1, None)
+            check("Navop 加密包缺密码应失败", False)
+        except ValueError:
+            check("Navop 加密包缺密码应失败", True)
+
+        # 无密码: 明文降级 (telnet 凭据无法携带, 改为提示输入)
+        f2 = Path(td) / "n2.json"
+        dbw2 = mkdb()
+        navop.write_navop(dbw2, f2)
+        raw2 = json.loads(f2.read_text(encoding="utf-8"))
+        pw_visible = next(c for c in raw2["connections"] if c["name"] == "pw")
+        check("Navop 明文降级", "encrypted_credentials" not in raw2
+              and json.loads(pw_visible["params"])["auth_method"]["Password"]["password"] == "P1")
+        db4 = navop.read_navop(f2)
+        by2 = {c.name: c for c in db4.connections}
+        check("Navop 明文降级往返", by2["pw"].password == "P1"
+              and by2["tnet"].password == ""
+              and any(t == "warn" and "telnet 凭据" in m for t, m in dbw2.report.items))
+
+        # v2 旧包: 密码是源主密钥 ENC: 密文, 不可解密 -> 置空 + warn
+        legacy = {"version": 2, "exported_at": 0, "workspaces": [], "connections": [
+            {"name": "old", "connection_type": "SshSftp",
+             "params": json.dumps({"host": "z", "port": 22, "username": "ou",
+                                   "auth_method": {"Password": {"password": "ENC:xxxx"}}}),
+             "sync_enabled": True}]}
+        f3 = Path(td) / "n3.json"
+        f3.write_text(json.dumps(legacy), encoding="utf-8")
+        db5 = navop.read_navop(f3)
+        old = db5.connections[0]
+        check("Navop v2 ENC: 置空+warn", old.password == "" and not old.password_available
+              and any(t == "warn" and "v2" in m for t, m in db5.report.items))
+
+
 def run() -> int:
     print("== selftest ==")
     test_redb_and_nyaterm()
@@ -568,6 +677,7 @@ def run() -> int:
     test_oxideterm()
     test_uniterm()
     test_mobaxterm()
+    test_navop()
     print()
     if FAILURES:
         print(f"selftest 失败 {len(FAILURES)} 项: {FAILURES}")

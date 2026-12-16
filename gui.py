@@ -33,6 +33,7 @@ WRITER_PROTOCOLS = {
     "oxideterm": {"ssh", "rdp"},
     "uniterm": {"ssh", "rdp", "vnc", "telnet", "serial", "local", "mosh", "ftp", "db"},
     "mobaxterm": {"ssh", "telnet", "rdp", "vnc"},
+    "navop": {"ssh", "rdp", "vnc", "telnet", "serial", "ftp"},
 }
 BODY_LIMIT = 10 * 1024 * 1024
 LOG_FILE = Path(tempfile.gettempdir()) / "tmigrate-gui.log"
@@ -181,6 +182,7 @@ class Handler(BaseHTTPRequestHandler):
             secret_key=(req.get("secret_key") or "").strip() or None,
             oxide_passphrase=(req.get("oxide_passphrase") or "").strip() or None,
             moba_master_password=(req.get("moba_master_password") or "").strip() or None,
+            navop_password=(req.get("navop_password") or "").strip() or None,
             export_keys=None)
         db = do_read(fmt, path, ns)
         conns = [{"id": c.id, "name": c.name, "protocol": c.protocol,
@@ -212,6 +214,9 @@ class Handler(BaseHTTPRequestHandler):
             # 目标侧主密码 (gui 传 target_moba_master_password) 与源侧共用同一语义
             moba_master_password=(req.get("moba_master_password")
                                   or req.get("target_moba_master_password") or "").strip() or None,
+            # Navop 同语义: 源侧读加密包密码 + 目标侧加密导出密码, 共用单字段
+            navop_password=(req.get("navop_password")
+                            or req.get("target_navop_password") or "").strip() or None,
             export_keys=(req.get("export_keys") or "").strip() or None)
         db = do_read(fmt, path, ns)
         picked = [copy.deepcopy(c) for c in db.connections if c.id in ids]
@@ -279,7 +284,7 @@ max-height:70vh;display:flex;flex-direction:column;padding:14px}
 <body>
 <div class="wrap">
 <h1>tmigrate 会话迁移</h1>
-<div class="sub">MeatShell / OxideTerm / uniTerm / NyaTerm / MobaXterm · 仅监听 127.0.0.1</div>
+<div class="sub">MeatShell / OxideTerm / uniTerm / NyaTerm / MobaXterm / Navop · 仅监听 127.0.0.1</div>
 
 <div class="card" id="s1">
   <h2>① 选择源</h2>
@@ -288,9 +293,10 @@ max-height:70vh;display:flex;flex-direction:column;padding:14px}
     <option value="meatshell">MeatShell</option>
     <option value="oxideterm">OxideTerm</option>
     <option value="uniterm">uniTerm</option>
-    <option value="nyaterm">NyaTerm (只读)</option>
-    <option value="mobaxterm">MobaXterm (ini)</option>
-  </select>
+     <option value="nyaterm">NyaTerm (只读)</option>
+     <option value="mobaxterm">MobaXterm (ini)</option>
+     <option value="navop">Navop (迁移包 JSON)</option>
+   </select>
   <label>路径</label>
   <div class="row"><input id="srcPath" placeholder="目录或文件路径">
   <button class="ghost" style="flex:0 0 auto" onclick="browse()">浏览</button></div>
@@ -311,9 +317,10 @@ max-height:70vh;display:flex;flex-direction:column;padding:14px}
     <div><label>目标格式</label><select id="tgt" onchange="refilter();tgtHint()">
       <option value="meatshell">MeatShell</option>
       <option value="oxideterm">OxideTerm</option>
-      <option value="uniterm">uniTerm</option>
-      <option value="mobaxterm">MobaXterm (ini)</option>
-    </select></div>
+       <option value="uniterm">uniTerm</option>
+       <option value="mobaxterm">MobaXterm (ini)</option>
+       <option value="navop">Navop (迁移包 JSON)</option>
+     </select></div>
     <div><label>目标路径</label><input id="dstPath"></div>
   </div>
   <div id="tgtCreds"></div>
@@ -346,9 +353,10 @@ max-height:70vh;display:flex;flex-direction:column;padding:14px}
 const $=id=>document.getElementById(id);
 let SCAN=null,WP={},CHECKED=new Set(),BROWSING='src';
 const CREDS={
- meatshell:[['secret_key','secret.key 路径 (可选, 缺失时加密密码置空)']],
- oxideterm:[['oxide_passphrase','.oxide 档案包口令 (可选)']],
- mobaxterm:[['moba_master_password','MobaXterm 主密码 (可选, 用于解密密码)']]};
+  meatshell:[['secret_key','secret.key 路径 (可选, 缺失时加密密码置空)']],
+  oxideterm:[['oxide_passphrase','.oxide 档案包口令 (可选)']],
+  mobaxterm:[['moba_master_password','MobaXterm 主密码 (可选, 用于解密密码)']],
+  navop:[['navop_password','Navop 迁移包密码 (加密包必填; 无加密包留空)']]};
 function credsHtml(){
   return (CREDS[$('fmt').value]||[]).map(([k,l])=>
     `<label>${l}</label><input type="password" id="${k}">`).join('');
@@ -396,7 +404,8 @@ async function scan(){
   try{
     const j=await post('/api/scan',{format:$('fmt').value,path:$('srcPath').value,
       secret_key:$('secret_key')?.value,oxide_passphrase:$('oxide_passphrase')?.value,
-      moba_master_password:$('moba_master_password')?.value});
+      moba_master_password:$('moba_master_password')?.value,
+      navop_password:$('navop_password')?.value});
     SCAN=j;WP=j.writer_protocols;CHECKED=new Set(j.connections.map(c=>c.id));
     $('s2').classList.add('on');
     tgtHint();
@@ -410,6 +419,9 @@ function tgtHint(){
   if($('tgt').value==='mobaxterm'&&$('fmt').value!=='mobaxterm'){
     $('tgtCreds').innerHTML='<label>MobaXterm 主密码 (填入则密码加密迁移; 导入端须设为同一主密码)</label>'
       +'<input type="password" id="target_moba_master_password">';
+  }else if($('tgt').value==='navop'&&$('fmt').value!=='navop'){
+    $('tgtCreds').innerHTML='<label>Navop 导出密码 (可选; 填入则凭据加密, 导入时填同一密码; 留空则明文降级写入)</label>'
+      +'<input type="password" id="target_navop_password">';
   }else{$('tgtCreds').innerHTML='';}
 }
 function refilter(){
@@ -452,6 +464,8 @@ async function convert(){
       secret_key:$('secret_key')?.value,oxide_passphrase:$('oxide_passphrase')?.value,
       moba_master_password:$('moba_master_password')?.value,
       target_moba_master_password:$('target_moba_master_password')?.value,
+      navop_password:$('navop_password')?.value,
+      target_navop_password:$('target_navop_password')?.value,
       export_keys:$('expKeys').value,ids:[...CHECKED]});
     $('s3').classList.add('on');
     $('rep').innerHTML=j.report.map(([t,m])=>`<span class="t-${t}">${t.toUpperCase().padEnd(4)} ${esc(m)}</span>`).join('\n');
