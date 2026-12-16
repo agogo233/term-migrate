@@ -14,7 +14,8 @@
   tmigrate.py gui [--port 8765] [--no-browser]          # 本地 Web 图形界面
 
 格式: meatshell / oxideterm / uniterm / mobaxterm / nyaterm / navop
-  nyaterm 仅支持作为源 (只读); navop 基于迁移包 JSON (读端需先在 navop 应用内导出)。
+  nyaterm 读端基于 .redb 直读, 写端产出官方 session-import JSON (GUI 内导入);
+  navop 基于迁移包 JSON (读端需先在 navop 应用内导出)。
 
 依赖: cryptography + argon2-cffi (加密格式解密封装, 含 .oxide 档案包与 navop 迁移包), msgpack (仅 .oxide 档案包)。
 """
@@ -65,7 +66,9 @@ def do_write(fmt: str, db: IRDatabase, path: str, args: argparse.Namespace) -> N
             out_info += "  (已提供主密码, 密码条目加密写入情况见上方报告; 导入端主密码须设为该值)"
         db.report.info(out_info)
     elif fmt == "nyaterm":
-        raise ValueError("NyaTerm 仅支持作为源 (只读), 不支持写入")
+        out = nyaterm.write_nyaterm(db, path)
+        db.report.info(f"输出: {out}  导入方式: NyaTerm 连接页 -> 导入 -> 选择此 JSON"
+                       "  (凭据内联/私钥入导入端加密 vault, 不覆盖现有连接)")
     elif fmt == "navop":
         out = navop.write_navop(db, path, export_password=args.navop_password)
         extra = ("  (加密包: 导入时填同一密码; 目标端需已设主密钥)"
@@ -76,9 +79,6 @@ def do_write(fmt: str, db: IRDatabase, path: str, args: argparse.Namespace) -> N
 
 
 def cmd_convert(args: argparse.Namespace) -> int:
-    if args.to == "nyaterm":
-        print("错误: NyaTerm 仅支持作为源 (只读)", file=sys.stderr)
-        return 2
     try:
         db = do_read(args.frm, args.from_path, args)
         if not db.connections:

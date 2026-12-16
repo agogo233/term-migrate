@@ -7,6 +7,7 @@
   4. uniTerm: 写/读往返
   5. MobaXterm: 真实 Bookmarks 样例 (UTF-16LE + 密码加密) 解密读取 + 写/读往返
   6. Navop: 迁移包 JSON v3 加密/明文降级 写->读 往返 + 错密码/缺密码拒收 + v2 ENC: 置空
+  7. NyaTerm 写入: 官方 session-import JSON (密码内联/私钥提 key_ref+去重/serial/local)
 """
 
 from __future__ import annotations
@@ -670,6 +671,81 @@ def test_navop() -> None:
               and any(t == "warn" and "v2" in m for t, m in db5.report.items))
 
 
+# ---------------------------------------------------------------- nyaterm 写入
+
+def test_nyaterm_write() -> None:
+    print("== nyaterm 写入 ==")
+
+    with tempfile.TemporaryDirectory() as td:
+        key_file = Path(td) / "ed25519"
+        key_file.write_text("FILEKEY", encoding="utf-8")
+        db = IRDatabase()
+        db.add(IRConnection(id="", name="pw", protocol="ssh", host="a", port=22,
+                            username="root", password="P1", group="ops",
+                            notes="note-pw", tags=["t1", "t2"]))
+        db.add(IRConnection(id="", name="keyc", protocol="ssh", host="b", port=22,
+                            username="u", auth_type="key", key_content="FAKEKEY",
+                            password="keypass"))
+        db.add(IRConnection(id="", name="keyp", protocol="ssh", host="b2", port=22,
+                            username="u", auth_type="key", key_path=str(key_file),
+                            password="kpass", group="ops"))
+        db.add(IRConnection(id="", name="keyp2", protocol="ssh", host="b3", port=22,
+                            username="u", auth_type="key", key_path=str(key_file)))
+        db.add(IRConnection(id="", name="agent", protocol="ssh", host="c", port=22,
+                            username="ag", auth_type="agent"))
+        db.add(IRConnection(id="", name="tnet", protocol="telnet", host="f", port=23,
+                            password="tpw"))
+        db.add(IRConnection(id="", name="com1", protocol="serial", host="COM3",
+                            port=115200))
+        db.add(IRConnection(id="", name="loc", protocol="local",
+                            options={"shell_path": "/bin/bash"}))
+        db.add(IRConnection(id="", name="w2k", protocol="rdp", host="d", port=3389))
+        db.add(IRConnection(id="", name="px", protocol="ssh", host="p", port=22,
+                            username="pxu", password="ppw",
+                            proxy=IRProxy(scheme="socks5", host="127.0.0.1", port=1080)))
+        db.add(IRConnection(id="", name="nouser", protocol="ssh", host="nu", port=22))
+        db.add(IRConnection(id="", name="noshell", protocol="local"))
+        out = Path(td) / "import.json"
+        nyaterm.write_nyaterm(db, out)
+        raw = json.loads(out.read_text(encoding="utf-8"))
+        sessions = {s["name"]: s for s in raw["sessions"]}
+        check("NyaTerm 导入 JSON 结构",
+              raw["version"] == 1 and len(raw["sessions"]) == 10
+              and raw["groups"] == [{"path": ["ops"]}]
+              and any(t == "skip" and "w2k" in m for t, m in db.report.items))
+        check("NyaTerm 空用户名/缺 shell 防拒收",
+              "username" not in sessions["nouser"]
+              and "noshell" not in sessions
+              and any(t == "skip" and "noshell" in m for t, m in db.report.items))
+        check("NyaTerm 密码内联",
+              sessions["pw"]["auth"] == {"mode": "password", "password": "P1"}
+              and sessions["pw"]["group_path"] == ["ops"]
+              and sessions["pw"]["description"] == "note-pw"
+              and sessions["pw"]["tags"] == ["t1", "t2"]
+              and sessions["tnet"]["port"] == 23)
+        keys = {k["ref"]: k for k in raw["ssh_keys"]}
+        check("NyaTerm 内联私钥条目",
+              len(raw["ssh_keys"]) == 2 and keys["key-1"]["private_key"] == "FAKEKEY"
+              and keys["key-1"]["passphrase"] == "keypass")
+        check("NyaTerm key_path 读取+去重",
+              sessions["keyp"]["auth"] == {"mode": "key", "key_ref": "key-2"}
+              and sessions["keyp2"]["auth"] == {"mode": "key", "key_ref": "key-2"}
+              and keys["key-2"]["private_key"] == "FILEKEY"
+              and keys["key-2"]["passphrase"] == "kpass")
+        check("NyaTerm agent 留空+warn", "auth" not in sessions["agent"]
+              and any(t == "warn" and "agent" in m and "px" not in m
+                      for t, m in db.report.items))
+        check("NyaTerm serial/local",
+              sessions["com1"]["port_name"] == "COM3"
+              and sessions["com1"]["baud_rate"] == 115200
+              and "host" not in sessions["com1"]
+              and sessions["loc"]["type"] == "local_terminal"
+              and sessions["loc"]["shell_path"] == "/bin/bash")
+        check("NyaTerm 代理 warn 不丢弃", sessions["px"]["auth"]["password"] == "ppw"
+              and any(t == "warn" and "px" in m and "代理" in m
+                      for t, m in db.report.items))
+
+
 def run() -> int:
     print("== selftest ==")
     test_redb_and_nyaterm()
@@ -678,6 +754,7 @@ def run() -> int:
     test_uniterm()
     test_mobaxterm()
     test_navop()
+    test_nyaterm_write()
     print()
     if FAILURES:
         print(f"selftest 失败 {len(FAILURES)} 项: {FAILURES}")

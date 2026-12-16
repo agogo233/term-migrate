@@ -34,6 +34,7 @@ WRITER_PROTOCOLS = {
     "uniterm": {"ssh", "rdp", "vnc", "telnet", "serial", "local", "mosh", "ftp", "db"},
     "mobaxterm": {"ssh", "telnet", "rdp", "vnc"},
     "navop": {"ssh", "rdp", "vnc", "telnet", "serial", "ftp"},
+    "nyaterm": {"ssh", "telnet", "serial", "local"},
 }
 BODY_LIMIT = 10 * 1024 * 1024
 LOG_FILE = Path(tempfile.gettempdir()) / "tmigrate-gui.log"
@@ -202,8 +203,6 @@ class Handler(BaseHTTPRequestHandler):
         ids = set(req.get("ids") or [])
         if fmt not in FORMATS or target not in WRITER_PROTOCOLS:
             raise ValueError("未知格式")
-        if target == "nyaterm":
-            raise ValueError("NyaTerm 仅支持作为源 (只读)")
         if not path or not target_path:
             raise ValueError("源/目标路径为空")
         if not ids:
@@ -293,7 +292,7 @@ max-height:70vh;display:flex;flex-direction:column;padding:14px}
     <option value="meatshell">MeatShell</option>
     <option value="oxideterm">OxideTerm</option>
     <option value="uniterm">uniTerm</option>
-     <option value="nyaterm">NyaTerm (只读)</option>
+     <option value="nyaterm">NyaTerm (redb / 便携快照)</option>
      <option value="mobaxterm">MobaXterm (ini)</option>
      <option value="navop">Navop (迁移包 JSON)</option>
    </select>
@@ -320,6 +319,7 @@ max-height:70vh;display:flex;flex-direction:column;padding:14px}
        <option value="uniterm">uniTerm</option>
        <option value="mobaxterm">MobaXterm (ini)</option>
        <option value="navop">Navop (迁移包 JSON)</option>
+       <option value="nyaterm">NyaTerm (导入 JSON)</option>
      </select></div>
     <div><label>目标路径</label><input id="dstPath"></div>
   </div>
