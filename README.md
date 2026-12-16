@@ -49,7 +49,7 @@ python3 tmigrate.py gui --no-browser --port 8765
 | MeatShell | ✓ | ✓ | sessions.json + secret.key (ChaCha20-Poly1305) |
 | OxideTerm | ✓ | ✓ | connections.json; .oxide 档案包只读 |
 | uniTerm | ✓ | ✓ | connections.json (明文密码) |
-| NyaTerm | ✓ | ✓ | 读 nyaterm.redb / 便携 zip 快照; 写官方 session-import JSON (密码内联, 私钥提 ssh_keys[] 按 key_ref 引用) |
+| NyaTerm | ✓ | ✓ | 读 nyaterm.redb / 便携 zip 快照 (密钥口令可读, 主密码加密的除外); 写官方 session-import JSON (密码内联, 私钥提 ssh_keys[] 按 key_ref 引用, 口令随条目) |
 | MobaXterm | ✓ | ✓ | MobaXterm.ini [Bookmarks]; 读/写密码需 `--moba-master-password` (legacy 零 IV 加密写入 [Passwords] 段) |
 | Navop | ✓ | ✓ | 原生迁移包 JSON (v3); 加密包需 `--navop-password` (Argon2id + AES-256-GCM), 无密码明文降级; telnet 凭据走包内钥匙串 |
 
@@ -67,6 +67,12 @@ python3 tmigrate.py gui --no-browser --port 8765
   **整个文件**——写端对这类会话 (空用户名、缺 shell_path 的本地会话等)
   自动 skip 并在报告中说明, 绝不产出会被整文件拒收的包
 - 代理/跳板/隧道: 导入 JSON 无对应字段, 不迁移 (warn)
+
+### 密钥口令 (passphrase) 迁移
+
+IR 约定 key 认证时 `password` 字段承载口令。MeatShell / OxideTerm / uniTerm /
+Navop / NyaTerm(源) 均可读出; OxideTerm / uniTerm / MeatShell / NyaTerm / Navop
+均可写入。例外: **MobaXterm 相关链路暂不支持口令** (ini 槽位待真实样例定稿)。
 
 ## 依赖
 

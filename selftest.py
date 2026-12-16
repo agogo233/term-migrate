@@ -184,8 +184,31 @@ NYA_CONN2_JSON = json.dumps({
     "auth": {"mode": "none"},
 }).encode()
 
+NYA_CONN3_JSON = json.dumps({
+    "id": "cccccccc-dddd-eeee-ffff-000000000001",
+    "name": "key-host",
+    "type": "ssh",
+    "host": "10.1.1.9",
+    "port": 22,
+    "username": "ops",
+    "auth": {"mode": "key", "key_id": "k1"},
+}).encode()
+
+NYA_CONN4_JSON = json.dumps({
+    "id": "cccccccc-dddd-eeee-ffff-000000000002",
+    "name": "key-enc",
+    "type": "ssh",
+    "host": "10.1.1.10",
+    "port": 22,
+    "username": "ops",
+    "auth": {"mode": "key", "key_id": "k2"},
+}).encode()
+
 NYA_GROUP_JSON = json.dumps({"id": "g1", "name": "生产"}).encode()
-NYA_CRED_JSON = json.dumps({"id": "k1", "name": "id_rsa", "path": "/home/u/.ssh/id_rsa"}).encode()
+NYA_CRED_JSON = json.dumps({"id": "k1", "name": "id_rsa", "path": "/home/u/.ssh/id_rsa",
+                            "passphrase": "key-pass"}).encode()
+NYA_CRED2_JSON = json.dumps({"id": "k2", "name": "enc_key", "path": "/k/x",
+                             "passphrase": "hidden", "encrypted": True}).encode()
 
 
 def test_redb_and_nyaterm() -> None:
@@ -198,9 +221,11 @@ def test_redb_and_nyaterm() -> None:
               got == PageNumber(region, idx, order))
 
     redb_bytes = build_redb({
-        "connections": [(b"connections/c1", NYA_CONN_JSON), (b"connections/c2", NYA_CONN2_JSON)],
+        "connections": [(b"connections/c1", NYA_CONN_JSON), (b"connections/c2", NYA_CONN2_JSON),
+                        (b"connections/c3", NYA_CONN3_JSON), (b"connections/c4", NYA_CONN4_JSON)],
         "groups": [(b"groups/g1", NYA_GROUP_JSON)],
-        "credentials": [(b"credentials/credential/k1", NYA_CRED_JSON)],
+        "credentials": [(b"credentials/credential/k1", NYA_CRED_JSON),
+                        (b"credentials/credential/k2", NYA_CRED2_JSON)],
     })
     with tempfile.TemporaryDirectory() as td:
         db_file = Path(td) / "nyaterm.redb"
@@ -208,10 +233,10 @@ def test_redb_and_nyaterm() -> None:
         rf = RedbFile(db_file)
         check("表清单", rf.tables() == ["connections", "credentials", "groups"])
         rows = rf.iter_table("connections")
-        check("connections 行数", len(rows) == 2)
+        check("connections 行数", len(rows) == 4)
 
         db = nyaterm.read_nyaterm(db_file)
-        check("NyaTerm 连接数", len(db.connections) == 2)
+        check("NyaTerm 连接数", len(db.connections) == 4)
         c1 = next(c for c in db.connections if c.name == "web-prod")
         check("NyaTerm ssh 字段", c1.protocol == "ssh" and c1.host == "10.1.1.5"
               and c1.port == 2222 and c1.username == "deploy"
@@ -219,13 +244,22 @@ def test_redb_and_nyaterm() -> None:
               and c1.group == "生产" and c1.notes == "生产 Web 机")
         c2 = next(c for c in db.connections if c.name == "nas")
         check("NyaTerm telnet/none", c2.protocol == "telnet" and c2.auth_type == "none")
+        c3 = next(c for c in db.connections if c.name == "key-host")
+        check("NyaTerm 密钥口令读取", c3.auth_type == "key"
+              and c3.key_path == "/home/u/.ssh/id_rsa"
+              and c3.password == "key-pass" and c3.password_available)
+        c4 = next(c for c in db.connections if c.name == "key-enc")
+        check("NyaTerm 加密口令置空+提示", c4.auth_type == "key" and c4.password == ""
+              and not c4.password_available
+              and any(t == "info" and "key-enc" in m and "口令" in m
+                      for t, m in db.report.items))
 
         # zip 便携快照变体
         zip_file = Path(td) / "portable.zip"
         with zipfile.ZipFile(zip_file, "w") as zf:
             zf.writestr("nyaterm.redb", redb_bytes)
         db2 = nyaterm.read_nyaterm(zip_file)
-        check("NyaTerm zip 快照", len(db2.connections) == 2)
+        check("NyaTerm zip 快照", len(db2.connections) == 4)
 
     # 分支页 (BRANCH) 覆盖: 表定义树与 connections 表 root 均为分支页
     def pn_data(idx: int) -> PageNumber:

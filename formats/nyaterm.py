@@ -117,7 +117,14 @@ def _conn_from_doc(doc: dict, groups: dict, creds: dict, rep) -> IRConnection | 
         auth_type = "key"
         key_id = auth.get("key_id")
         if key_id and key_id in creds:
-            key_path = creds[key_id].get("path", "") or key_path
+            kd = creds[key_id]
+            key_path = kd.get("path", "") or key_path
+            if kd.get("encrypted"):
+                rep.info(f"[{name}] 引用密钥 {key_id} 的口令被主密码加密, 口令不可迁移")
+            else:
+                pw = kd.get("passphrase", "") or ""   # IR 约定: key 认证时 password=口令
+        elif key_id:
+            rep.info(f"[{name}] 引用密钥 {key_id} 不在凭据表内, 口令不可迁移")
     elif mode == "keyboard_interactive":
         auth_type = "keyboard-interactive"
     elif mode in ("none", "agent"):
