@@ -747,7 +747,8 @@ def test_nyaterm_write() -> None:
         check("NyaTerm 导入 JSON 结构",
               raw["version"] == 1 and len(raw["sessions"]) == 10
               and raw["groups"] == [{"path": ["ops"]}]
-              and any(t == "skip" and "w2k" in m for t, m in db.report.items))
+              and any(t == "skip" and "w2k" in m and "手工创建" in m
+                      for t, m in db.report.items))
         check("NyaTerm 空用户名/缺 shell 防拒收",
               "username" not in sessions["nouser"]
               and "noshell" not in sessions
@@ -758,6 +759,8 @@ def test_nyaterm_write() -> None:
               and sessions["pw"]["description"] == "note-pw"
               and sessions["pw"]["tags"] == ["t1", "t2"]
               and sessions["tnet"]["port"] == 23)
+        check("NyaTerm 无导入类型汇总提示",
+              any(t == "info" and "1 条协议无导入类型" in m for t, m in db.report.items))
         keys = {k["ref"]: k for k in raw["ssh_keys"]}
         check("NyaTerm 内联私钥条目",
               len(raw["ssh_keys"]) == 2 and keys["key-1"]["private_key"] == "FAKEKEY"

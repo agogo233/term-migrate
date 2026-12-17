@@ -184,9 +184,12 @@ def write_nyaterm(db: IRDatabase, output: str | Path) -> Path:
     rep = db.report
     p = Path(output)
     plan = [c for c in db.connections if c.protocol in NYATERM_TYPES]
+    skipped_unsupported = 0
     for c in db.connections:
         if c.protocol not in NYATERM_TYPES:
-            rep.skip(f"[{c.name}] 协议 {c.protocol} 无 NyaTerm 导入类型, 跳过")
+            rep.skip(f"[{c.name}] 协议 {c.protocol} 无 NyaTerm 导入类型"
+                     " (官方格式仅收 ssh/telnet/serial/local), 导入后需在 NyaTerm 手工创建")
+            skipped_unsupported += 1
             continue
         if c.proxy or c.tunnels or c.jump_ref:
             rep.warn(f"[{c.name}] 代理/隧道/跳板不迁移")
@@ -238,7 +241,10 @@ def write_nyaterm(db: IRDatabase, output: str | Path) -> Path:
            "groups": groups, "sessions": sessions}
     p.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n",
                  encoding="utf-8")
-    rep.info(f"NyaTerm: 导出 {len(sessions)} 条会话, 私钥 {len(keys)} 条 -> {p}")
+    summary = f"NyaTerm: 导出 {len(sessions)} 条会话, 私钥 {len(keys)} 条 -> {p}"
+    if skipped_unsupported:
+        summary += f"; 另 {skipped_unsupported} 条协议无导入类型, 需导入后手工创建"
+    rep.info(summary)
     return p
 
 
